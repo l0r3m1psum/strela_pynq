@@ -971,6 +971,65 @@ static void test_lib_basic(int fd) {
 
 }
 
+/* Every STRELA open at the same time. Each one holds its own contiguous tensor
+ * area for as long as it is open, so this is what runs out of CMA first when
+ * the areas are too large for the board. Fill half of each area with a pattern
+ * of its own, then check that none was overwritten by another device and that
+ * a device rejects pointers into another device's area. */
+static void test_lib_all_devices_at_once(int fd)
+{
+	enum { WORDS = 4 * 1024 * 1024 }; /* 16 MiB */
+	// 8 is the maximum number of supported by libstrela (STRELA_DEVICE_MAX)
+	strela_dev *devs[8] = { 0 };
+	strela_word *ptrs[8] = { 0 };
+	unsigned count = 0;
+	(void) fd;
+
+	CHECK(strela_dev_count(&count) != -1, "Can't count STRELAs");
+	if (count > ARRAY_SIZE(devs))
+		count = ARRAY_SIZE(devs);
+
+	for (unsigned i = 0; i < count; i++) {
+		devs[i] = strela_dev_init(i);
+		CHECK(strela_dev_ok(devs[i]),
+		      "STRELA %u failed to open with %u already open: error %d",
+		      i, i, strela_dev_get_err(devs[i]).errnum);
+	}
+
+	for (unsigned i = 0; i < count; i++) {
+		if (!strela_dev_ok(devs[i]))
+			continue;
+		strela_buffer b = strela_buffer_alloc(devs[i], WORDS);
+		CHECK(b.valid, "STRELA %u can't allocate %u words: error %d",
+		      i, WORDS, strela_dev_get_err(devs[i]).errnum);
+		if (!b.valid)
+			continue;
+		ptrs[i] = strela_buffer_to_ptr(devs[i], b);
+		for (unsigned w = 0; w < WORDS; w++)
+			ptrs[i][w] = (strela_word) (i << 28 | w);
+	}
+
+	for (unsigned i = 0; i < count; i++) {
+		if (!ptrs[i])
+			continue;
+		unsigned bad = 0;
+		for (unsigned w = 0; w < WORDS; w++)
+			bad += ptrs[i][w] != (strela_word) (i << 28 | w);
+		CHECK(bad == 0, "STRELA %u: %u words overwritten", i, bad);
+
+		for (unsigned j = 0; j < count; j++) {
+			if (j == i || !strela_dev_ok(devs[j]))
+				continue;
+			CHECK(!strela_buffer_from_ptr(devs[j], ptrs[i]).valid,
+			      "STRELA %u accepts a pointer into STRELA %u", j, i);
+		}
+	}
+
+	for (unsigned i = 0; i < count; i++)
+		if (devs[i])
+			strela_dev_deinit(devs[i]);
+}
+
 /* libstrela syncs whole cache lines: a flush is rounded out to them, an
  * invalidate must already cover them exactly, since rounding it would discard a
  * neighbour's unflushed data. Buffers that get invalidated are therefore
@@ -1484,6 +1543,7 @@ static const struct test timeout_tests[] = {
 
 static const struct test library_tests[] = {
 	{ "basic functionality", test_lib_basic },
+	{ "all devices open at once", test_lib_all_devices_at_once },
 	{ "memory can be exhausted",  test_lib_allocator_exhaustion },
 	{ "freeing all kernels frees each once",  test_lib_kernel_free_all },
 	{ "four way bypass",  test_lib_bypass },
