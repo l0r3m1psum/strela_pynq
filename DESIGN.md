@@ -178,6 +178,12 @@ The cost is that cache maintenance is now our job: `DRM_IOCTL_STRELA_GEM_SYNC`
 calls `dma_sync_single_for_device` / `_for_cpu` on a sub-range. Partial syncs
 are explicitly allowed by the DMA API.
 
+That includes the first hand-off: `dma_alloc_noncoherent()` zeroes a new buffer
+through the cache and leaves it dirty, so `strela_gem_create()` syncs it for the
+device before returning it. Without that sync, an evicted line of zeroes could
+overwrite what the CGRA wrote. It hit on the board 2 runs in 20, in the
+`jobs chained by fences` test, whose middle buffers userspace never syncs.
+
 ### D12 — The driver allocates its own buffers, `DMA_BIDIRECTIONAL`
 `drm_gem_dma_create()` hardcodes `DMA_TO_DEVICE` in its `dma_alloc_noncoherent()`
 call (`drm_gem_dma_helper.c:149`) — the direction is not a parameter. That

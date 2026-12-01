@@ -117,6 +117,20 @@ static struct drm_gem_dma_object *strela_gem_create(struct drm_device *drm,
 		goto err_release;
 	}
 
+	/* A new buffer starts out owned by the CPU: dma_direct_alloc_pages()
+	 * zeroes it with a plain memset through the cache, and leaves the zeroes
+	 * there as dirty lines. The DMA API says to hand it to the device before
+	 * the device uses it (dma_alloc_pages() in
+	 * Documentation/core-api/dma-api.rst), and this is that hand-off.
+	 *
+	 * Without it, a dirty line evicted after the CGRA has written that
+	 * memory overwrites the output with zeroes. Nothing else would clean it:
+	 * userspace syncs only the buffers it touches, and a buffer only the
+	 * CGRA touches, such as the one between two chained jobs, never gets a
+	 * GEM_SYNC. QEMU has no caches, so only the board shows this. */
+	dma_sync_single_for_device(drm->dev, dma_obj->dma_addr, size,
+				   DMA_TO_DEVICE);
+
 	return dma_obj;
 
 err_release:

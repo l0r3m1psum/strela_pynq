@@ -851,6 +851,71 @@ static void test_fence_chain(int fd)
 	queue_chained_jobs(fd, 4);
 }
 
+/* What the CGRA wrote must survive the CPU's cache being flushed out from under
+ * it. The output buffer is new and the CPU never touches it before the job, so
+ * any lines of it still in the cache are left over from the driver's
+ * allocation. Those lines must be clean. A dirty one written back after the job
+ * overwrites the output, and the invalidate before reading cannot help: it
+ * comes too late.
+ *
+ * Writing over several times the Zynq's 512 KB L2 evicts every line, so a dirty
+ * line fails this every time, not just when an eviction happens to fall in the
+ * window. queue_chained_jobs() caught this only 1 run in 10. Under QEMU, with no
+ * caches, this passes trivially. */
+static void test_cache_flood_keeps_output(int fd)
+{
+	enum { N = 16, SIZE = N * STRELA_WORD_SIZE, FLOOD = 4 << 20, LINE = 32 };
+	__u32 config, unused_in, unused_out, in, out, sync;
+	__u32 *in_ptr, *out_ptr;
+	volatile unsigned char *flood;
+	int i;
+
+	CHECK(make_buffers(fd, &config, &unused_in, &unused_out) == 0,
+	      "gem_new failed: %s", strerror(errno));
+	if (gem_new_mapped(fd, SIZE, &in, (void **)&in_ptr) ||
+	    gem_new_mapped(fd, SIZE, &out, (void **)&out_ptr)) {
+		CHECK(false, "buffer setup failed: %s", strerror(errno));
+		return;
+	}
+
+	CHECK(gem_sync(fd, in, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE,
+		0, SIZE) == 0, "sync(in) failed: %s", strerror(errno));
+	for (i = 0; i < N; i++)
+		in_ptr[i] = 0xf100d000u + i;
+	CHECK(gem_sync(fd, in, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE,
+		0, SIZE) == 0, "sync(in) failed: %s", strerror(errno));
+
+	sync = submit(fd, config, in, out);
+	CHECK(sync != 0, "submit failed: %s", strerror(errno));
+	if (!sync)
+		return;
+	CHECK(syncobj_wait(fd, sync, 2000), "fence never signalled");
+	syncobj_put(fd, sync);
+
+	/* One write per cache line. Through a volatile pointer, so that the
+	 * compiler cannot drop the writes to memory that is freed right after. */
+	flood = malloc(FLOOD);
+	if (!flood) {
+		CHECK(false, "no memory to flood the cache with");
+		return;
+	}
+	for (i = 0; i < FLOOD; i += LINE)
+		flood[i] = (unsigned char)i;
+	free((void *)flood);
+
+	CHECK(gem_sync(fd, out, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ,
+		0, SIZE) == 0, "sync(out) failed: %s", strerror(errno));
+	for (i = 0; i < N; i++)
+		CHECK(out_ptr[i] == 0xf100d000u + i,
+		      "word %d is 0x%08x, expected 0x%08x",
+		      i, out_ptr[i], 0xf100d000u + i);
+	CHECK(gem_sync(fd, out, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_READ,
+		0, SIZE) == 0, "sync(out) failed: %s", strerror(errno));
+
+	munmap(in_ptr, SIZE);
+	munmap(out_ptr, SIZE);
+}
+
 /* A bad in-fence handle is rejected, and the flag is what makes the field
  * count: without it the field is ignored, which is how old userspace keeps
  * working. */
@@ -1625,6 +1690,8 @@ static const struct test core_tests[] = {
 	{ "a starved output times out", test_starved_output },
 	{ "two processes share a device", test_two_processes },
 	{ "jobs chained by fences run in order", test_fence_chain },
+	{ "the CPU's cache does not overwrite device output",
+	  test_cache_flood_keeps_output },
 };
 
 /* Needs slow jobs and shallow queues. */
