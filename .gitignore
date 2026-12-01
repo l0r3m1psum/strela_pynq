@@ -21,7 +21,6 @@ modules.order
 #
 # Test binaries built from tools/
 #
-/tools/test_allocator
 /tools/test_bypass
 /tools/test_strela
 

@@ -54,6 +54,12 @@ static const struct {
 		"library",
 		"sim_dev_count=2",
 	},
+	{
+		/* libstrela's allocator alone. It needs no device, but every
+		 * round loads the module. */
+		"allocator",
+		"sim_dev_count=1",
+	},
 };
 
 static int load_module(const char *args)

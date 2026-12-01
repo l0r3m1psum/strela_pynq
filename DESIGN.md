@@ -471,14 +471,16 @@ Three layers, all runnable without hardware:
    `tests/qemu_init.c`) which boots a kernel with an initramfs, loads the module
    and runs the suites.
 
-Because parameters are load-time only (D6), the harness runs the module three
-times with different parameters, one suite each:
+Because parameters are load-time only (D6), the harness loads the module once
+per suite, each time with that suite's parameters:
 
 | Suite | Module parameters | Covers |
 |---|---|---|
 | `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, a starved output, two processes |
 | `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fences across devices, and leaving work in flight for teardown to fail |
 | `timeout` | `sim_job_delay_us=900000` | jobs exceeding the 500 ms timeout |
+| `library` | `sim_dev_count=2` | libstrela on top of the driver |
+| `allocator` | `sim_dev_count=1` (unused) | libstrela's free list alone: random allocations at alignments up to a page, checked for overlaps and for coalescing back into one block. `test_strela2 allocator <seed>` replays a run |
 
 Reloading between suites also exercises unload, and the `queue` suite ends by
 deliberately leaving jobs queued so that removal has something to retire.

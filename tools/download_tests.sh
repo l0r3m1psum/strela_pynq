@@ -15,4 +15,5 @@ ssh root@${BOARD_IP_ADDR} << EOF
 
 	./test_strela2
 	./test_strela2 library
+	./test_strela2 allocator
 EOF

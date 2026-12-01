@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -23,6 +24,14 @@
 
 #define STRELA_TESTING_BITSTREAMS
 #include "strela.h"
+
+/* The free list libstrela hands out buffers from. The library keeps it private,
+ * so the allocator suite compiles its own copy of the source, and uses only the
+ * free list from it. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "allocators.c"
+#pragma GCC diagnostic pop
 
 static strela_word
 max(strela_word a, strela_word b) { return a > b ? a : b; }
@@ -1504,6 +1513,97 @@ test_lib_job_submit_and_wait(int fd) {
 	}
 }
 
+/* ------------------------------------------------------------------------- */
+
+/* The allocator suite's random sequence: from the clock, unless given after the
+ * suite name. A failure is reproducible only with its seed, so it is printed,
+ * and `test_strela2 allocator <seed>` replays it. */
+static unsigned allocator_seed;
+
+/* Sizes from a few bytes to 1/64 of the arena, so the list fragments. */
+static size_t random_allocation_size(size_t arena)
+{
+	int r = rand() % 100;
+
+	if (r < 15)
+		return rand() % 16 + 1;
+	if (r < 80)
+		return rand() % 2048 + 17;
+	return rand() % (arena / 64) + 2065;
+}
+
+/* Random allocations and frees, with libstrela's first-fit policy, until the
+ * arena runs out and well after. Each allocation is painted with its own byte
+ * and checked when freed, so two that overlap show as a wrong byte. Alignments
+ * run from below the allocator's minimum up to a page: 64 is the one libstrela
+ * asks for, a cache line, so that syncing one buffer never touches another.
+ * Freeing everything must coalesce the list back into the block it started
+ * as. */
+static void test_free_list_torture(int fd)
+{
+	enum { ARENA = 4 << 20, MAX_LIVE = 1000, ITERATIONS = 100000 };
+	static const size_t alignments[] = { 8, 16, 64, 4096 };
+	static struct {
+		unsigned char *ptr;
+		size_t size;
+		unsigned char pattern;
+	} live[MAX_LIVE];
+	unsigned char *arena = malloc(ARENA);
+	int count = 0;
+	Free_List fl = { 0 };
+
+	(void)fd;
+	if (!arena) {
+		CHECK(false, "no memory for the arena");
+		return;
+	}
+	ksft_print_msg("seed %u\n", allocator_seed);
+	srand(allocator_seed);
+	free_list_init(&fl, arena, ARENA);
+	fl.policy = Placement_Policy_Find_First;
+
+	for (int i = 0; i < ITERATIONS && !failures; i++) {
+		if (count == 0 || (count < MAX_LIVE && rand() % 2)) {
+			size_t size = random_allocation_size(ARENA);
+			size_t align = alignments[rand() % ARRAY_SIZE(alignments)];
+			unsigned char *ptr = free_list_alloc(&fl, size, align);
+
+			/* Full: the frees will make room. */
+			if (!ptr)
+				continue;
+			CHECK((uintptr_t)ptr % align == 0,
+			      "%zu bytes at %p are not %zu-byte aligned",
+			      size, (void *)ptr, align);
+			live[count].ptr = ptr;
+			live[count].size = size;
+			live[count].pattern = rand() & 0xFF;
+			memset(ptr, live[count].pattern, size);
+			count++;
+		} else {
+			int j = rand() % count;
+
+			for (size_t k = 0; k < live[j].size; k++) {
+				if (live[j].ptr[k] != live[j].pattern) {
+					CHECK(false,
+					      "byte %zu of the %zu at %p is 0x%02x, not 0x%02x",
+					      k, live[j].size, (void *)live[j].ptr,
+					      live[j].ptr[k], live[j].pattern);
+					break;
+				}
+			}
+			free_list_free(&fl, live[j].ptr);
+			live[j] = live[--count];
+		}
+	}
+	while (count)
+		free_list_free(&fl, live[--count].ptr);
+
+	CHECK(fl.used == 0, "%zu bytes in use after freeing everything", fl.used);
+	CHECK(fl.head && !fl.head->next && fl.head->block_size == fl.size,
+	      "the free list did not coalesce back into one block");
+	free(arena);
+}
+
 struct test {
 	const char *name;
 	void (*fn)(int fd);
@@ -1553,6 +1653,12 @@ static const struct test library_tests[] = {
 	// { "test partial relu",  test_lib_partial_relu },
 };
 
+/* libstrela's allocator alone: it needs no device, but runs under every
+ * architecture the harness emulates. */
+static const struct test allocator_tests[] = {
+	{ "free list torture", test_free_list_torture },
+};
+
 static const struct {
 	const char *name;
 	const struct test *tests;
@@ -1562,8 +1668,12 @@ static const struct {
 	{ "queue", queue_tests, ARRAY_SIZE(queue_tests) },
 	{ "timeout", timeout_tests, ARRAY_SIZE(timeout_tests) },
 	{ "library", library_tests, ARRAY_SIZE(library_tests) },
+	{ "allocator", allocator_tests, ARRAY_SIZE(allocator_tests) },
 };
 
+/*   test_strela2 [suite] [seed]
+ *
+ * The seed is for the allocator suite. */
 int main(int argc, char **argv)
 {
 	const char *wanted = argc > 1 ? argv[1] : "core";
@@ -1582,6 +1692,16 @@ int main(int argc, char **argv)
 	if (!tests) {
 		fprintf(stderr, "unknown suite '%s'\n", wanted);
 		return 2;
+	}
+	if (argc > 2) {
+		allocator_seed = (unsigned)strtoul(argv[2], NULL, 0);
+	} else {
+		/* The seconds alone would barely change under QEMU: with no RTC
+		 * the clock starts at boot. */
+		struct timespec ts;
+
+		clock_gettime(CLOCK_REALTIME, &ts);
+		allocator_seed = (unsigned)(ts.tv_sec ^ ts.tv_nsec);
 	}
 
 	fd = strela_open(0);

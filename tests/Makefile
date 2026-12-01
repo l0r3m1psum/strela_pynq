@@ -24,7 +24,7 @@ MODULE ?=
 
 CFLAGS      := -Wall -Wextra -O2
 TEST_CFLAGS := $(CFLAGS) -Wno-unused-parameter \
-	-I$(src)/include -I$(src)/include/uapi -I$(OUT)/uapi/include \
+	-I$(src)/include -I$(src)/include/uapi -I$(src)/lib -I$(OUT)/uapi/include \
 	-I$(KSRC)/tools/testing/selftests
 
 LIBSTRELA ?= $(OUT)/lib/libstrela.a
@@ -49,7 +49,9 @@ $(OUT)/uapi/include/drm/drm.h:
 	$(MAKE) -C $(KDIR) ARCH=$(ARCH) headers_install \
 		INSTALL_HDR_PATH=$(OUT)/uapi > /dev/null
 
-$(OUT)/test_strela2: test_strela2.c $(LIBSTRELA) $(OUT)/uapi/include/drm/drm.h
+# allocators.c too: the allocator suite compiles it in.
+$(OUT)/test_strela2: test_strela2.c $(src)/lib/allocators.c $(LIBSTRELA) \
+		$(OUT)/uapi/include/drm/drm.h
 	@mkdir -p $(OUT)
 	$(CC) $(TEST_CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
