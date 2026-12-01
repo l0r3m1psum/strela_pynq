@@ -2,6 +2,8 @@
 
 set -e
 
+# This will be needed to debug inside qemu.
+
 # TODO(Diego): parametrize for ARM build
 
 wget https://ftp.gnu.org/gnu/gdb/gdb-15.1.tar.xz

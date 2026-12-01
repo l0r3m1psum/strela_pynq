@@ -26,7 +26,7 @@ LIB_SRC    := $(wildcard lib/*.c include/*.h)
 TESTS      := $(MAKE) -C tests KSRC=$(CURDIR)/3rdparty/linux-xlnx
 LIB        := $(MAKE) -C lib
 
-.PHONY: all driver lib board-tests test test-arm test-x86_64 board-kernel test-kernels clean
+.PHONY: all driver lib board-tests test test-arm test-x86_64 board-kernel test-kernels clean test-board
 
 all: driver lib board-tests
 
