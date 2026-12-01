@@ -312,7 +312,7 @@ strela_kernel_free(strela_dev *dev, strela_kernel kernel) {
 		} else {
 			fprintf(stderr, "Kernel freeing is not implemented right now "
 				"because separate configuration and execution is not "
-				"supported yet. If you want to free memory you need to call"
+				"supported yet. If you want to free memory you need to call "
 				"strela_kernel_free_all\n");
 		}
 	}
