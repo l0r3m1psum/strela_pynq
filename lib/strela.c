@@ -32,7 +32,7 @@ enum strela_job_phase {
 	STRELA_JOB_FREE,        /* slot not in use */
 	STRELA_JOB_CONFIGURED,  /* submit is filled in, can be submitted */
 	STRELA_JOB_SUBMITTED,   /* in the driver, fence_fd is valid */
-	STRELA_JOB_DONE,        /* status is final, can be reconfigured or resubmitted */
+	STRELA_JOB_DONE,        /* status is final, can only be polled, waited or freed */
 };
 
 struct strela_job_slot {
@@ -42,6 +42,9 @@ struct strela_job_slot {
 	/* Valid when DONE: 1, or the job's negative errno. Per job, so a
 	 * timeout does not touch the device's sticky error. */
 	int status;
+	/* Its kernel was freed while it was configured, so it can only be freed:
+	 * the kernel's slot may already hold another one. */
+	bool orphaned;
 };
 
 struct strela_dev {
@@ -52,11 +55,12 @@ struct strela_dev {
 	unsigned kernels_bo_handle;
 	void *kernels_bo_map;
 
-	strela_job backward_compat_job;
-
 	bool initialized;
 	strela_res res;
 	Pool kernel_pool;
+	/* Which kernel slots are handed out: the pool keeps its free list inside
+	 * the slots themselves, so it cannot tell. */
+	bool kernel_allocated[128];
 	Free_List buffer_free_list;
 
 	struct strela_job_slot jobs[STRELA_JOBS_MAX];
@@ -248,7 +252,9 @@ strela_kernel_alloc(strela_dev *dev) {
 		if (ptr) {
 			unsigned handle = ((uintptr_t) ptr - (uintptr_t) dev->kernel_pool.buf)
 				/ ((uintptr_t) STRELA_KERNEL_SIZE * (uintptr_t) 4);
-			assert(handle < 128);
+			assert(handle < COUNTOF(dev->kernel_allocated));
+			assert(!dev->kernel_allocated[handle]);
+			dev->kernel_allocated[handle] = true;
 			res.valid = true;
 			res.handle = handle;
 		} else {
@@ -272,14 +278,19 @@ strela_sync(strela_dev *dev, __u32 handle, __u32 flags, size_t offset_words, siz
 	}
 }
 
-// TODO: do an out of band data structure for the pool allocator to be able to
-// check if a handle is allocated or not and return STRELA_ERR_BAD_ARG if it is.
-// struct { bool allocated; uint8_t next_free; } free_list[128];
+/* The handle names a kernel that is allocated now. A handle kept past its free
+ * names a slot that may since have been handed out again, which this cannot
+ * tell apart. */
+static bool
+strela_kernel_is_allocated(strela_dev *dev, strela_kernel kernel) {
+	return kernel.valid && kernel.handle < COUNTOF(dev->kernel_allocated)
+		&& dev->kernel_allocated[kernel.handle];
+}
 
 void
 strela_kernel_set(strela_dev *dev, strela_kernel kernel, const uint32_t data[STRELA_KERNEL_SIZE]) {
 	if (strela_dev_ok(dev)) {
-		if (!kernel.valid || kernel.handle >= 128) {
+		if (!strela_kernel_is_allocated(dev, kernel)) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		}
 	}
@@ -297,30 +308,48 @@ strela_kernel_set(strela_dev *dev, strela_kernel kernel, const uint32_t data[STR
 	}
 }
 
+// TODO(Diego): reorganize the code in such a way that this forward declarations
+// are not needed.
+struct strela_job_slot;
+static void strela_job_slot_finish(strela_dev *dev, struct strela_job_slot *slot);
+
+/* Never fails. Freeing an invalid handle, what a failed strela_kernel_alloc
+ * returns, or a kernel that is not allocated (a double free) does nothing:
+ * the slot must not go into the pool twice, or two later allocations would
+ * share it. */
 void
 strela_kernel_free(strela_dev *dev, strela_kernel kernel) {
-	if (strela_dev_ok(dev)) {
-		if (!kernel.valid || kernel.handle >= 128) {
-			dev->res.errnum = -STRELA_ERR_BAD_ARG;
-		}
-	}
+	if (strela_dev_ok(dev) && strela_kernel_is_allocated(dev, kernel)) {
+		dev->kernel_allocated[kernel.handle] = false;
 
-	if (strela_dev_ok(dev)) {
-		unsigned char *ptr = dev->kernel_pool.buf + kernel.handle * STRELA_KERNEL_SIZE * 4;
-		if (false) {
-			pool_free(&dev->kernel_pool, ptr);
-		} else {
-			fprintf(stderr, "Kernel freeing is not implemented right now "
-				"because separate configuration and execution is not "
-				"supported yet. If you want to free memory you need to call "
-				"strela_kernel_free_all\n");
+		__u32 offset = kernel.handle * STRELA_KERNEL_SIZE;
+		/* A job only names its kernel by offset, so the slot cannot be reused
+		 * while one that names it is still in the driver, or could still be
+		 * submitted. */
+		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
+			struct strela_job_slot *slot = &dev->jobs[i];
+			if (slot->submit.config.offset == offset) {
+				if (slot->phase == STRELA_JOB_SUBMITTED)
+					strela_job_slot_finish(dev, slot);
+				else if (slot->phase == STRELA_JOB_CONFIGURED)
+					slot->orphaned = true;
+			}
 		}
+		pool_free(&dev->kernel_pool, dev->kernel_pool.buf + offset * sizeof(strela_word));
 	}
 }
 
 void
 strela_kernel_free_all(strela_dev *dev) {
 	if (strela_dev_ok(dev)) {
+		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
+			struct strela_job_slot *slot = &dev->jobs[i];
+			if (slot->phase == STRELA_JOB_SUBMITTED)
+				strela_job_slot_finish(dev, slot);
+			else if (slot->phase == STRELA_JOB_CONFIGURED)
+				slot->orphaned = true;
+		}
+		memset(dev->kernel_allocated, 0, sizeof dev->kernel_allocated);
 		pool_free_all(&dev->kernel_pool);
 	}
 }
@@ -570,6 +599,9 @@ strela_job_slot_finish(strela_dev *dev, struct strela_job_slot *slot) {
 			abort();
 		}
 	}
+	/* A DONE job can still be polled: strela_kernel_free finishes jobs it
+	 * does not release. */
+	slot->status = ioctl_syncobj_status(dev->fd, slot->submit.out_syncobj);
 	slot->phase = STRELA_JOB_DONE;
 }
 
@@ -600,9 +632,8 @@ strela_job_slot_release(strela_dev *dev, struct strela_job_slot *slot) {
 	}
 }
 
-// NOTE(Diego): This makes handles to valid jobs invalid. including, of course
-// backward_compat_job in the strela_dev instace. Right now it is hard for me to
-// reason about this. Maybe using "generational handles" can solve this problem
+// NOTE(Diego): This makes handles to valid jobs invalid. Right now it is hard
+// for me to reason about this. Maybe using "generational handles" can solve this problem
 // but it is overkill?
 // https://floooh.github.io/2018/06/17/handles-vs-pointers.html
 void
@@ -621,7 +652,7 @@ strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf) {
 	strela_job res = {0};
 
 	if (strela_dev_ok(dev)) {
-		if (!kernel.valid || kernel.handle >= 128) {
+		if (!strela_kernel_is_allocated(dev, kernel)) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		}
 	}
@@ -723,11 +754,20 @@ strela_job_free(strela_dev *dev, strela_job job) {
 	}
 }
 
+/* A job is submitted once, like a Metal command buffer: running the same work
+ * again takes a new job. A job names its kernel only by its slot, so one that
+ * could be resubmitted would load whatever the slot holds by then. */
 bool
 strela_job_submit(strela_dev *dev, strela_job job) {
 	struct strela_job_slot *slot = strela_job_slot_get(
-		dev, job, phase_singleton(STRELA_JOB_CONFIGURED) | phase_singleton(STRELA_JOB_DONE)
+		dev, job, phase_singleton(STRELA_JOB_CONFIGURED)
 	);
+
+	if (strela_dev_ok(dev)) {
+		if (slot->orphaned) {
+			dev->res.errnum = -STRELA_ERR_BAD_ARG;   /* its kernel was freed */
+		}
+	}
 
 	if (strela_dev_ok(dev)) {
 		if (ioctl(dev->fd, DRM_IOCTL_STRELA_SUBMIT, &slot->submit) == -1) {
@@ -737,16 +777,6 @@ strela_job_submit(strela_dev *dev, strela_job job) {
 	}
 
 	if (strela_dev_ok(dev)) {
-		/* We want to allow at the API level to execute multiple times the same
-		 * job back-to-back i.e. submit+wait. Logically it should be an
-		 * idempotent operation. */
-		if (slot->phase == STRELA_JOB_DONE) {
-			if (close(slot->fence_fd) == -1) {
-				perror("close");
-				abort();
-			}
-		}
-
 		/* The job is in the driver from here on, whatever the export does. */
 		slot->phase = STRELA_JOB_SUBMITTED;
 
@@ -983,7 +1013,6 @@ strela_dev_init(unsigned which_strela) {
 				dev->tensors_bo_map,
 				STRELA_TENSOR_MEMORY_SIZE
 			);
-			memset(&dev->backward_compat_job, 0, sizeof dev->backward_compat_job);
 			/* This should not be needed but we do it just in case... */
 			memset(dev->jobs, 0, sizeof dev->jobs);
 		} else {
@@ -1024,26 +1053,4 @@ strela_dev_deinit(strela_dev *dev) {
 		/* No need to free_all the allocators. */
 	}
 	memset(dev, 0, sizeof *dev);
-}
-
-/* Old Execution submodule ****************************************************/
-
-void
-strela_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf) {
-	if (dev->backward_compat_job.valid) {
-		strela_job_free(dev, dev->backward_compat_job);
-	}
-	dev->backward_compat_job = strela_job_config(dev, kernel, conf);
-}
-
-strela_job_state
-strela_execute(strela_dev *dev) {
-	strela_job job = dev->backward_compat_job;
-
-	strela_job_submit(dev, job);
-	strela_job_wait(dev, job, 2000);
-	strela_job_state state = strela_job_poll(dev, job);
-	/* The driver should fail the job even before two seconds. */
-	assert(state != STRELA_JOB_PENDING);
-	return state;
 }

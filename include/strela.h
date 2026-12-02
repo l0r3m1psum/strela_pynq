@@ -160,16 +160,15 @@ struct strela_job {
 
 typedef enum { STRELA_JOB_PENDING, STRELA_JOB_OK, STRELA_JOB_FAILED } strela_job_state;
 
+// TODO(Diego): the signature all along should have been the one below...
+// strela_job strela_job_config(strela_dev *dev, strela_kernel kernel, const strela_conf *confs, size_t len);
 strela_job       strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf);
 void             strela_job_free(strela_dev *dev, strela_job job);
 void             strela_job_free_all(strela_dev *dev);
-bool             strela_job_submit(strela_dev *dev, strela_job job);   /* false: queue full */
+bool             strela_job_submit(strela_dev *dev, strela_job job);   /* once per job; false: queue full */
 strela_job_state strela_job_poll(strela_dev *dev, strela_job job);
 bool             strela_job_wait(strela_dev *dev, strela_job job, int timeout_ms);
 int              strela_job_fd(strela_dev *dev, strela_job job);       /* pollable */
-
-void strela_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf);
-strela_job_state strela_execute(strela_dev *dev);
 
 #ifdef STRELA_TESTING_BITSTREAMS
 /* Configured for four colums
