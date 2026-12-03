@@ -366,7 +366,7 @@ hardware ignores that field (H12), but still requires the offset to be inside
 the buffer, so the address register never points outside it.
 
 `strela_submit()` in the tests keeps a small spare buffer and points every
-binding the caller left zeroed at it. libstrela needs none: `strela_config()`
+binding the caller left zeroed at it. libstrela needs none: `strela_job_config()`
 gives all eight columns the tensors buffer, so an unused member of
 `strela_conf` is that handle with a count of 0.
 
