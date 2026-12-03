@@ -170,105 +170,59 @@ static int gem_close(int fd, __u32 handle)
 	return ioctl(fd, DRM_IOCTL_GEM_CLOSE, &args);
 }
 
-/* Sync objects: created by userspace, handed to submit, waited on afterwards. */
-static __u32 syncobj_new(int fd)
+/* A job's fence is a sync_file fd, which submit returns. poll(2) says whether
+ * it signalled; a timeout of 0 means "is it signalled right now". */
+static bool fence_wait(int fence, int timeout_ms)
 {
-	struct drm_syncobj_create args = { 0 };
+	struct pollfd pfd = { .fd = fence, .events = POLLIN };
 
-	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &args) < 0)
-		return 0;
-	return args.handle;
+	return poll(&pfd, 1, timeout_ms) == 1;
 }
 
-static void syncobj_put(int fd, __u32 handle)
+/* A wait says only "signalled", never why: the fence's status does, and it is
+ * how a test tells a failed job from a good one. 1 once the job completed, 0
+ * while it is pending, or a negative errno, the job's or that of the ioctl. */
+static int fence_status(int fence)
 {
-	struct drm_syncobj_destroy args = { .handle = handle };
+	struct sync_file_info info = { 0 };
 
-	if (handle)
-		ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &args);
-}
-
-/* DRM_IOCTL_SYNCOBJ_WAIT takes an absolute CLOCK_MONOTONIC deadline, so a
- * timeout of 0 means "is it signalled right now". */
-static bool syncobj_wait(int fd, __u32 handle, int timeout_ms)
-{
-	struct timespec ts;
-	struct drm_syncobj_wait args = {
-		.handles = (__u64)(uintptr_t)&handle,
-		.count_handles = 1,
-		.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-	};
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	args.timeout_nsec = (__s64)ts.tv_sec * 1000000000 + ts.tv_nsec +
-			    (__s64)timeout_ms * 1000000;
-
-	return ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args) == 0;
-}
-
-/* Sync object handles are per open file. Moving a fence to another device means
- * exporting the object as an fd and importing it there. Returns a handle valid
- * on dst_fd, or 0. */
-static __u32 syncobj_import(int dst_fd, int src_fd, __u32 handle)
-{
-	struct drm_syncobj_handle export = { .handle = handle };
-	struct drm_syncobj_handle import = { 0 };
-	int ret;
-
-	if (ioctl(src_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export) < 0)
-		return 0;
-
-	import.fd = export.fd;
-	ret = ioctl(dst_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import);
-	close(export.fd);
-
-	return ret == 0 ? import.handle : 0;
-}
-
-/* A wait says only "signalled", never why. The fence's error is visible through
- * a sync_file export, which is how a test tells a failed job from a good one. */
-static int syncobj_status(int fd, __u32 handle)
-{
-	struct drm_syncobj_handle export = {
-		.handle = handle,
-		.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-	};
-	struct sync_fence_info fence_info = { 0 };
-	struct sync_file_info info = {
-		.num_fences = 1,
-		.sync_fence_info = (__u64)(uintptr_t)&fence_info,
-	};
-	int ret;
-
-	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export) < 0)
+	if (ioctl(fence, SYNC_IOC_FILE_INFO, &info) < 0)
 		return -errno;
-
-	ret = ioctl(export.fd, SYNC_IOC_FILE_INFO, &info);
-	close(export.fd);
-	if (ret < 0)
-		return -errno;
-
-	return fence_info.status;
+	return info.status;
 }
 
-/* DRM_IOCTL_STRELA_SUBMIT, for callers that fill in only the columns they use.
- * Every binding has to name a buffer, so the ones left zeroed are pointed at a
- * spare one, with their count still 0. The job holds its own reference to the
- * spare, so the handle can go as soon as the submit returns. */
-static int strela_submit(int fd, struct drm_strela_submit *args)
+static void fence_put(int fence)
+{
+	if (fence >= 0)
+		close(fence);
+}
+
+/* DRM_IOCTL_STRELA_SUBMIT of runs[0..run_count), for callers that fill in only
+ * the columns they use. Every binding has to name a buffer, so the ones left
+ * zeroed are pointed at a spare one, with their count still 0. The job holds
+ * its own reference to the spare, so the handle can go as soon as the submit
+ * returns. The job's fence fd is left in args->out_fence_fd, -1 on failure,
+ * for the caller to put. */
+static int strela_submit(int fd, struct drm_strela_submit *args,
+			 struct drm_strela_run *runs, __u32 run_count)
 {
 	__u32 spare;
 	int ret, err;
 
+	args->out_fence_fd = -1;
 	if (gem_new(fd, STRELA_WORD_SIZE, &spare))
 		return -1;
 
-	for (int i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		if (!args->inputs[i].handle)
-			args->inputs[i].handle = spare;
-		if (!args->outputs[i].handle)
-			args->outputs[i].handle = spare;
+	for (__u32 r = 0; r < run_count; r++) {
+		for (int i = 0; i < STRELA_NUM_IO_COLS; i++) {
+			if (!runs[r].inputs[i].handle)
+				runs[r].inputs[i].handle = spare;
+			if (!runs[r].outputs[i].handle)
+				runs[r].outputs[i].handle = spare;
+		}
 	}
+	args->runs = (__u64)(uintptr_t)runs;
+	args->run_count = run_count;
 
 	ret = ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, args);
 	err = errno;
@@ -277,48 +231,32 @@ static int strela_submit(int fd, struct drm_strela_submit *args)
 	return ret;
 }
 
-/* Submit a job reading in_handle and writing out_handle, optionally waiting for
- * in_syncobj first (0 means no dependency). The completion fence lands in
- * out_syncobj. Returns 0, or -1 with errno set. */
+/* Submit a job reading in_handle and writing out_handle, once in_fence has
+ * signalled (-1: no dependency). Returns the job's fence, or -1 with errno
+ * set. */
 static int submit_after(int fd, __u32 config, __u32 in_handle, __u32 out_handle,
-			__u32 out_syncobj, __u32 in_syncobj)
+			int in_fence)
 {
 	struct drm_strela_submit args = {
 		.config = { .handle = config, .count = 80 },
-		.out_syncobj = out_syncobj,
-		.in_syncobj = in_syncobj,
+		.in_fence_fd = in_fence,
 	};
+	struct drm_strela_run run = { 0 };
 
-	if (in_syncobj)
-		args.flags |= DRM_STRELA_SUBMIT_WAIT_SYNCOBJ;
-
-	args.inputs[0] = (struct drm_strela_strided_binding){
+	run.inputs[0] = (struct drm_strela_strided_binding){
 		.handle = in_handle, .count = 16, .stride = 1,
 	};
-	args.outputs[0] = (struct drm_strela_binding){
+	run.outputs[0] = (struct drm_strela_binding){
 		.handle = out_handle, .count = 16,
 	};
 
-	return strela_submit(fd, &args);
+	return strela_submit(fd, &args, &run, 1) < 0 ? -1 : args.out_fence_fd;
 }
 
-/* Submit with a fresh sync object; returns its handle, or 0 with errno set. */
-static __u32 submit(int fd, __u32 config, __u32 in_handle, __u32 out_handle)
+/* Returns the job's fence, or -1 with errno set. */
+static int submit(int fd, __u32 config, __u32 in_handle, __u32 out_handle)
 {
-	__u32 sync = syncobj_new(fd);
-
-	if (!sync)
-		return 0;
-
-	if (submit_after(fd, config, in_handle, out_handle, sync, 0) < 0) {
-		int err = errno;
-
-		syncobj_put(fd, sync);
-		errno = err;
-		return 0;
-	}
-
-	return sync;
+	return submit_after(fd, config, in_handle, out_handle, -1);
 }
 
 /* Buffers big enough for the bindings above. */
@@ -347,18 +285,19 @@ static int make_buffers(int fd, __u32 *config, __u32 *in, __u32 *out)
 /* A job runs to completion and its fence signals. */
 static void test_single_job(int fd)
 {
-	__u32 config, in, out, sync;
+	__u32 config, in, out;
+	int sync;
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed: %s",
 	      strerror(errno));
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit failed: %s", strerror(errno));
-	if (!sync)
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
 		return;
 
-	CHECK(syncobj_wait(fd, sync, 2000), "fence never signalled");
-	syncobj_put(fd, sync);
+	CHECK(fence_wait(sync, 2000), "fence never signalled");
+	fence_put(sync);
 }
 
 /* TODO(Diego): libsterla should allocate a single GEM BO for kernels and
@@ -382,9 +321,11 @@ static void test_single_job(int fd)
 static void test_data_is_copied(int fd)
 {
 	enum { N = 16, COLS = 3 };
-	__u32 config, in[COLS], out[COLS], sync;
+	__u32 config, in[COLS], out[COLS];
+	int sync;
 	__u32 *in_ptr[COLS], *out_ptr[COLS], *config_ptr;
-	struct drm_strela_submit args = { 0 };
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+	struct drm_strela_run run = { 0 };
 	int c, i;
 
 	if (gem_new_mapped(fd, 80 * STRELA_WORD_SIZE, &config, (void **)&config_ptr)) {
@@ -427,28 +368,25 @@ static void test_data_is_copied(int fd)
 			"sync(in %d) failed: %s", c, strerror(errno));
 	}
 
-	sync = syncobj_new(fd);
-	CHECK(sync != 0, "syncobj_new failed");
-
 	args.config = (struct drm_strela_binding){
 		.handle = config, .count = 80,
 	};
-	args.out_syncobj = sync;
 	for (c = 0; c < COLS; c++) {
-		args.inputs[c] = (struct drm_strela_strided_binding){
+		run.inputs[c] = (struct drm_strela_strided_binding){
 			.handle = in[c], .count = N, .stride = 1,
 		};
-		args.outputs[c] = (struct drm_strela_binding){
+		run.outputs[c] = (struct drm_strela_binding){
 			.handle = out[c], .count = N,
 		};
 	}
 	/* Column 3 is left for strela_submit() to mark unused. */
 
-	CHECK(strela_submit(fd, &args) == 0,
+	CHECK(strela_submit(fd, &args, &run, 1) == 0,
 	      "submit failed: %s", strerror(errno));
-	CHECK(syncobj_wait(fd, sync, 4000), "fence never signalled");
-	CHECK(syncobj_status(fd, sync) > 0, "the job reported an error");
-	syncobj_put(fd, sync);
+	sync = args.out_fence_fd;
+	CHECK(fence_wait(sync, 4000), "fence never signalled");
+	CHECK(fence_status(sync) > 0, "the job reported an error");
+	fence_put(sync);
 
 	for (c = 0; c < COLS; c++) {
 		CHECK(gem_sync(fd, out[c], DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ,
@@ -516,51 +454,53 @@ static void test_gem_sync_args(int fd)
  * apart under emulation, where an ioctl costs more than a job. */
 static void test_submit_is_async(int fd)
 {
-	__u32 config, in, out, sync;
+	__u32 config, in, out;
+	int sync;
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit failed: %s", strerror(errno));
-	if (!sync)
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
 		return;
 
-	CHECK(!syncobj_wait(fd, sync, 0),
+	CHECK(!fence_wait(sync, 0),
 	      "fence already signalled when submit returned; submit is blocking?");
-	CHECK(syncobj_wait(fd, sync, 4000), "job never finished");
-	syncobj_put(fd, sync);
+	CHECK(fence_wait(sync, 4000), "job never finished");
+	fence_put(sync);
 }
 
 /* A job the hardware never finishes must not hang the driver: the timeout work
  * fails the fence (with -ECANCELED), and the queue keeps moving. */
 static void test_timeout(int fd)
 {
-	__u32 config, in, out, sync, next;
+	__u32 config, in, out;
+	int sync, next;
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit failed: %s", strerror(errno));
-	if (!sync)
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
 		return;
 
-	CHECK(syncobj_wait(fd, sync, 4000),
+	CHECK(fence_wait(sync, 4000),
 	      "fence never signalled; a timed-out job must still signal");
 
 	/* A wait cannot report this, so ask the fence itself. */
-	CHECK(syncobj_status(fd, sync) < 0,
-	      "fence reports status %d; expected an error", syncobj_status(fd, sync));
+	CHECK(fence_status(sync) < 0,
+	      "fence reports status %d; expected an error", fence_status(sync));
 
-	syncobj_put(fd, sync);
+	fence_put(sync);
 
 	/* Every job times out in this configuration, so the check is that the
 	 * device keeps accepting and retiring work rather than wedging. */
 	next = submit(fd, config, in, out);
-	CHECK(next != 0, "submit after a timeout failed: %s", strerror(errno));
-	if (next) {
-		CHECK(syncobj_wait(fd, next, 4000),
+	CHECK(next >= 0, "submit after a timeout failed: %s", strerror(errno));
+	if (next >= 0) {
+		CHECK(fence_wait(next, 4000),
 		      "device did not recover after a timeout");
-		syncobj_put(fd, next);
+		fence_put(next);
 	}
 }
 
@@ -571,26 +511,26 @@ static void test_fifo_order(int fd)
 {
 	enum { N = 6 };
 	__u32 config, in, out;
-	__u32 sync[N];
+	int sync[N];
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	for (int i = 0; i < N; i++) {
 		sync[i] = submit(fd, config, in, out);
-		CHECK(sync[i] != 0, "submit %d failed", i);
+		CHECK(sync[i] >= 0, "submit %d failed", i);
 	}
 
 	for (int i = 0; i < N; i++) {
-		CHECK(syncobj_wait(fd, sync[i], 2000), "job %d never finished", i);
+		CHECK(fence_wait(sync[i], 2000), "job %d never finished", i);
 
 		/* Zero timeout: state right now, no waiting. */
 		for (int j = 0; j < i; j++)
-			CHECK(syncobj_wait(fd, sync[j], 0),
+			CHECK(fence_wait(sync[j], 0),
 			      "job %d finished before job %d", i, j);
 	}
 
 	for (int i = 0; i < N; i++)
-		syncobj_put(fd, sync[i]);
+		fence_put(sync[i]);
 }
 
 /* The kernel holds a reference to every buffer a queued job uses, so dropping
@@ -598,22 +538,23 @@ static void test_fifo_order(int fd)
  * without those references it is a use-after-free. */
 static void test_buffers_outlive_handles(int fd)
 {
-	__u32 config, in, out, sync;
+	__u32 config, in, out;
+	int sync;
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit failed: %s", strerror(errno));
-	if (!sync)
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
 		return;
 
 	CHECK(gem_close(fd, config) == 0, "gem_close(config) failed");
 	CHECK(gem_close(fd, in) == 0, "gem_close(in) failed");
 	CHECK(gem_close(fd, out) == 0, "gem_close(out) failed");
 
-	CHECK(syncobj_wait(fd, sync, 2000),
+	CHECK(fence_wait(sync, 2000),
 	      "job did not survive its handles being closed");
-	syncobj_put(fd, sync);
+	fence_put(sync);
 }
 
 /* A rejected submit returns an error, queues nothing, and leaks no fd. */
@@ -621,15 +562,16 @@ static void test_bad_handle(int fd)
 {
 	struct drm_strela_submit args = {
 		.config = { .handle = 0xdeadbeef, .count = 80 },
-		.out_syncobj = syncobj_new(fd),
+		.in_fence_fd = -1,
 	};
+	struct drm_strela_run run = { 0 };
 	int before, after;
 
 	/* Count open fds by probing for the lowest free one. */
 	before = dup(0);
 	close(before);
 
-	CHECK(strela_submit(fd, &args) < 0,
+	CHECK(strela_submit(fd, &args, &run, 1) < 0,
 	      "submit with a bogus handle succeeded");
 	CHECK(errno == ENOENT || errno == EINVAL, "unexpected errno %d (%s)",
 	      errno, strerror(errno));
@@ -637,7 +579,7 @@ static void test_bad_handle(int fd)
 	after = dup(0);
 	close(after);
 	CHECK(before == after, "submit leaked an fd on the error path");
-	syncobj_put(fd, args.out_syncobj);
+	CHECK(args.out_fence_fd == -1, "a rejected submit returned a fence fd");
 }
 
 /* Each device has its own queue: a busy device does not hold up another one.
@@ -647,7 +589,7 @@ static void test_bad_handle(int fd)
 static void test_devices_are_independent(int fd0)
 {
 	__u32 config0, in0, out0, config1, in1, out1;
-	__u32 sync0, sync1;
+	int sync0, sync1;
 	unsigned int job_us;
 	int fd1 = strela_open(1);
 
@@ -667,22 +609,22 @@ static void test_devices_are_independent(int fd0)
 
 	/* Give device 0 a backlog, then submit a single job to device 1. */
 	for (int i = 0; i < 4; i++)
-		syncobj_put(fd0, submit(fd0, config0, in0, out0));
+		fence_put(submit(fd0, config0, in0, out0));
 
 	sync0 = submit(fd0, config0, in0, out0);
 	sync1 = submit(fd1, config1, in1, out1);
-	CHECK(sync0 && sync1, "submit failed");
+	CHECK(sync0 >= 0 && sync1 >= 0, "submit failed");
 
 	/* Device 1 has one job; device 0 has five. If the queues were shared,
 	 * device 1's job could not finish first. */
-	CHECK(syncobj_wait(fd1, sync1, 4000), "device 1 job never finished");
-	CHECK(!syncobj_wait(fd0, sync0, 0),
+	CHECK(fence_wait(sync1, 4000), "device 1 job never finished");
+	CHECK(!fence_wait(sync0, 0),
 	      "device 0 drained its whole queue first; shared queue?");
 
-	CHECK(syncobj_wait(fd0, sync0, 4000), "device 0 job never finished");
+	CHECK(fence_wait(sync0, 4000), "device 0 job never finished");
 
-	syncobj_put(fd0, sync0);
-	syncobj_put(fd1, sync1);
+	fence_put(sync0);
+	fence_put(sync1);
 	close(fd1);
 }
 
@@ -695,13 +637,14 @@ static void test_two_processes(int fd)
 
 	if (pid == 0) {
 		int own_fd = strela_open(0);
-		__u32 config, in, out, sync;
+		__u32 config, in, out;
+		int sync;
 
 		if (own_fd < 0 || make_buffers(own_fd, &config, &in, &out))
 			_exit(1);
 
 		sync = submit(own_fd, config, in, out);
-		_exit(sync && syncobj_wait(own_fd, sync, 4000) ? 0 : 1);
+		_exit(sync >= 0 && fence_wait(sync, 4000) ? 0 : 1);
 	}
 
 	CHECK(pid > 0, "fork failed");
@@ -718,7 +661,7 @@ static void test_two_processes(int fd)
 static void test_in_fence(int fd0)
 {
 	__u32 config0, in0, out0, config1, in1, out1;
-	__u32 sync0, sync1, imported;
+	int sync0, sync1;
 	long start_ms, elapsed_ms;
 	unsigned int job_us, job_ms;
 	int fd1 = strela_open(1);
@@ -739,19 +682,13 @@ static void test_in_fence(int fd0)
 	CHECK(make_buffers(fd1, &config1, &in1, &out1) == 0, "gem_new(1) failed");
 
 	sync0 = submit(fd0, config0, in0, out0);
-	CHECK(sync0 != 0, "submit on device 0 failed: %s", strerror(errno));
-	if (!sync0)
+	CHECK(sync0 >= 0, "submit on device 0 failed: %s", strerror(errno));
+	if (sync0 < 0)
 		goto out;
 
-	/* Sync object handles are per open file, so the fence has to be exported
-	 * from one device and imported into the other. */
-	imported = syncobj_import(fd1, fd0, sync0);
-	CHECK(imported != 0, "could not move the sync object between devices: %s",
-	      strerror(errno));
-
-	sync1 = syncobj_new(fd1);
-	CHECK(submit_after(fd1, config1, in1, out1, sync1, imported) == 0,
-	      "submit with an in-fence failed: %s", strerror(errno));
+	/* A fence fd is not tied to the device that made it. */
+	sync1 = submit_after(fd1, config1, in1, out1, sync0);
+	CHECK(sync1 >= 0, "submit with an in-fence failed: %s", strerror(errno));
 
 	/* Device 1 is idle, so only the dependency can hold this back. Both jobs
 	 * take sim_job_delay_us, so with the dependency honoured the second
@@ -759,18 +696,17 @@ static void test_in_fence(int fd0)
 	 * would finish after one, alongside the first. Emulation only makes
 	 * this slower, never faster, so the lower bound is safe. */
 	start_ms = now_ms();
-	CHECK(syncobj_wait(fd1, sync1, 8000), "the dependent job never ran");
+	CHECK(fence_wait(sync1, 8000), "the dependent job never ran");
 	elapsed_ms = now_ms() - start_ms;
 
 	CHECK(elapsed_ms > (long)(job_ms + job_ms / 2),
 	      "the dependent job finished in %ldms; two jobs of %ums each should take longer",
 	      elapsed_ms, job_ms);
-	CHECK(syncobj_wait(fd0, sync0, 0),
+	CHECK(fence_wait(sync0, 0),
 	      "the dependent job finished before the job it waits on");
 
-	syncobj_put(fd1, sync1);
-	syncobj_put(fd1, imported);
-	syncobj_put(fd0, sync0);
+	fence_put(sync1);
+	fence_put(sync0);
 out:
 	close(fd1);
 }
@@ -783,7 +719,8 @@ static void queue_chained_jobs(int fd, int n)
 	enum { SIZE = 16 * STRELA_WORD_SIZE };
 	__u32 config, unused_in, unused_out;
 	/* NOTE(Diego): hmm VLA bad but I guess fine for testing. */
-	__u32 buf[n + 1], sync[n];
+	__u32 buf[n + 1];
+	int sync[n];
 	__u32 *first, *last;
 	int i;
 
@@ -816,20 +753,18 @@ static void queue_chained_jobs(int fd, int n)
 		0, SIZE) == 0, "sync(first) failed: %s", strerror(errno));
 
 	for (i = 0; i < n; i++) {
-		sync[i] = syncobj_new(fd);
-		CHECK(sync[i] != 0, "syncobj_new(%d) failed", i);
-		CHECK(submit_after(fd, config, buf[i], buf[i + 1], sync[i],
-				   i ? sync[i - 1] : 0) == 0,
-		      "submit %d failed: %s", i, strerror(errno));
+		sync[i] = submit_after(fd, config, buf[i], buf[i + 1],
+				       i ? sync[i - 1] : -1);
+		CHECK(sync[i] >= 0, "submit %d failed: %s", i, strerror(errno));
 	}
 
-	CHECK(syncobj_wait(fd, sync[n - 1], 4000), "the last job never finished");
+	CHECK(fence_wait(sync[n - 1], 4000), "the last job never finished");
 
 	/* Positive means signalled without error, so this also catches a job
 	 * that is still pending once the one waiting on it is done. */
 	for (i = 0; i < n; i++)
-		CHECK(syncobj_status(fd, sync[i]) > 0, "job %d has fence status %d",
-		      i, syncobj_status(fd, sync[i]));
+		CHECK(fence_status(sync[i]) > 0, "job %d has fence status %d",
+		      i, fence_status(sync[i]));
 
 	CHECK(gem_sync(fd, buf[n], DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ,
 		0, SIZE) == 0, "sync(last) failed: %s", strerror(errno));
@@ -841,7 +776,7 @@ static void queue_chained_jobs(int fd, int n)
 		0, SIZE) == 0, "sync(last) failed: %s", strerror(errno));
 
 	for (i = 0; i < n; i++)
-		syncobj_put(fd, sync[i]);
+		fence_put(sync[i]);
 	munmap(first, SIZE);
 	munmap(last, SIZE);
 }
@@ -865,7 +800,8 @@ static void test_fence_chain(int fd)
 static void test_cache_flood_keeps_output(int fd)
 {
 	enum { N = 16, SIZE = N * STRELA_WORD_SIZE, FLOOD = 4 << 20, LINE = 32 };
-	__u32 config, unused_in, unused_out, in, out, sync;
+	__u32 config, unused_in, unused_out, in, out;
+	int sync;
 	__u32 *in_ptr, *out_ptr;
 	volatile unsigned char *flood;
 	int i;
@@ -886,11 +822,11 @@ static void test_cache_flood_keeps_output(int fd)
 		0, SIZE) == 0, "sync(in) failed: %s", strerror(errno));
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit failed: %s", strerror(errno));
-	if (!sync)
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
 		return;
-	CHECK(syncobj_wait(fd, sync, 2000), "fence never signalled");
-	syncobj_put(fd, sync);
+	CHECK(fence_wait(sync, 2000), "fence never signalled");
+	fence_put(sync);
 
 	/* One write per cache line. Through a volatile pointer, so that the
 	 * compiler cannot drop the writes to memory that is freed right after. */
@@ -916,42 +852,30 @@ static void test_cache_flood_keeps_output(int fd)
 	munmap(out_ptr, SIZE);
 }
 
-/* A bad in-fence handle is rejected, and the flag is what makes the field
- * count: without it the field is ignored, which is how old userspace keeps
- * working. */
+/* An in-fence that is an fd but not a sync_file, here the device's own, is
+ * rejected. */
 static void test_in_fence_bad_handle(int fd)
 {
 	struct drm_strela_submit args = {
-		.flags = DRM_STRELA_SUBMIT_WAIT_SYNCOBJ,
-		.in_syncobj = 0xdeadbeef,
+		.in_fence_fd = fd,
 	};
-	__u32 config, in, out, sync;
+	struct drm_strela_run run = { 0 };
+	__u32 config, in, out;
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
-	args.out_syncobj = syncobj_new(fd);
 	args.config = (struct drm_strela_binding){
 		.handle = config, .count = 80,
 	};
-	args.inputs[0] = (struct drm_strela_strided_binding){
+	run.inputs[0] = (struct drm_strela_strided_binding){
 		.handle = in, .count = 16, .stride = 1,
 	};
-	args.outputs[0] = (struct drm_strela_binding){
+	run.outputs[0] = (struct drm_strela_binding){
 		.handle = out, .count = 16,
 	};
 
-	CHECK(strela_submit(fd, &args) < 0,
-	      "submit accepted a sync object that does not exist");
-	CHECK(errno == ENOENT || errno == EINVAL, "unexpected errno %d (%s)",
-	      errno, strerror(errno));
-	syncobj_put(fd, args.out_syncobj);
-
-	/* Same bogus handle, no flag: ignored. */
-	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit without the flag failed: %s", strerror(errno));
-	if (sync) {
-		CHECK(syncobj_wait(fd, sync, 8000), "job never finished");
-		syncobj_put(fd, sync);
-	}
+	CHECK(strela_submit(fd, &args, &run, 1) < 0,
+	      "submit accepted an in-fence that is not a fence");
+	CHECK(errno == EINVAL, "unexpected errno %d (%s)", errno, strerror(errno));
 }
 
 /* Leaves jobs queued on purpose and returns without waiting for them. The
@@ -965,12 +889,12 @@ static void test_leave_work_queued(int fd)
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	for (int i = 0; i < 4; i++) {
-		__u32 sync = submit(fd, config, in, out);
+		int sync = submit(fd, config, in, out);
 
-		/* Dropping the sync object leaves the job in flight with nobody
+		/* Closing the fence leaves the job in flight with nobody
 		 * waiting, which is the case teardown has to handle. */
-		CHECK(sync != 0, "submit %d failed: %s", i, strerror(errno));
-		syncobj_put(fd, sync);
+		CHECK(sync >= 0, "submit %d failed: %s", i, strerror(errno));
+		fence_put(sync);
 	}
 }
 
@@ -1115,12 +1039,9 @@ enum { LIB_SYNC_WORDS = 64 / sizeof(strela_word) };
 static strela_job_state lib_run(strela_dev *dev, strela_kernel kernel,
 				strela_conf *conf)
 {
-	strela_job job = strela_job_config(dev, kernel, conf);
-	strela_job_state state;
+	strela_job job = strela_job_submit(dev, kernel, conf, 1);
+	strela_job_state state = strela_job_wait(dev, job, 2000);
 
-	strela_job_submit(dev, job);
-	strela_job_wait(dev, job, 2000);
-	state = strela_job_poll(dev, job);
 	/* The driver fails a job well before two seconds. */
 	CHECK(state != STRELA_JOB_PENDING, "the job is still pending");
 	if (job.valid)
@@ -1164,7 +1085,7 @@ static void test_lib_bypass(int fd)
 	size_t len2 = len1 + len%4;
 	// Here we do not care if input or output are valid or not since if we
 	// calculate junk values because one of the two buffers is not valid it
-	// means that the context is not okay and the strela_job_config function
+	// means that the context is not okay and the strela_job_submit function
 	// will ignore the data.
 	strela_conf conf = {
 		.inp0_offset = input.offset_words_from_base + len1*0, .inp0_count = len1, .inp0_stride = 1,
@@ -1212,6 +1133,76 @@ static void test_lib_bypass(int fd)
 	strela_dev_reset_err(dev);
 	// This is not necessary but it is something that the library should be
 	// capable of doing.
+	strela_buffer_free_all(dev);
+	strela_kernel_free_all(dev);
+}
+
+/* One library job runs several confs: conf k copies input slice k to output
+ * slice CONFS-1-k, all in one submit. */
+static void test_lib_batch(int fd)
+{
+	enum { CONFS = 4, N = LIB_SYNC_WORDS, WORDS = CONFS * N };
+	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_kernel kernel = strela_kernel_alloc(dev);
+	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
+	strela_buffer input = strela_buffer_alloc(dev, WORDS);
+	strela_buffer output = strela_buffer_alloc(dev, WORDS);
+	strela_conf confs[CONFS];
+	strela_job job;
+
+	CHECK(strela_dev_ok(dev), "initialization failed");
+	if (strela_dev_ok(dev)) {
+		strela_word *in = strela_buffer_to_ptr(dev, input);
+		strela_word *out = strela_buffer_to_ptr(dev, output);
+		for (size_t i = 0; i < WORDS; i++) {
+			in[i] = 0x5000 + i;
+			out[i] = 0;
+		}
+	}
+	for (size_t k = 0; k < CONFS; k++) {
+		confs[k] = (strela_conf){
+			.inp0_offset = input.offset_words_from_base + k * N,
+			.inp0_count = N, .inp0_stride = 1,
+			.out0_offset = output.offset_words_from_base + (CONFS - 1 - k) * N,
+			.out0_count = N,
+		};
+	}
+	strela_buffer_flush(dev, input, 0, WORDS);
+	strela_buffer_flush(dev, output, 0, WORDS);
+
+	job = strela_job_submit(dev, kernel, confs, CONFS);
+	CHECK(strela_job_wait(dev, job, 2000) == STRELA_JOB_OK, "the batch did not complete");
+	if (job.valid)
+		strela_job_free(dev, job);
+
+	strela_buffer_inval(dev, output, 0, WORDS);
+	CHECK(strela_dev_ok(dev), "the batch failed: %d", strela_dev_get_err(dev).errnum);
+	if (strela_dev_ok(dev)) {
+		strela_word *out = strela_buffer_to_ptr(dev, output);
+		for (size_t k = 0; k < CONFS; k++) {
+			for (size_t i = 0; i < N; i++) {
+				strela_word want = 0x5000 + k * N + i;
+				strela_word got = out[(CONFS - 1 - k) * N + i];
+				CHECK(got == want, "conf %zu word %zu is %d, expected %d",
+				      k, i, got, want);
+			}
+		}
+	}
+
+	/* An empty job, with no confs at all, completes like any other. */
+	job = strela_job_submit(dev, kernel, NULL, 0);
+	CHECK(strela_job_wait(dev, job, 2000) == STRELA_JOB_OK, "the empty job did not complete");
+	if (job.valid)
+		strela_job_free(dev, job);
+	CHECK(strela_dev_ok(dev), "the empty job failed: %d", strela_dev_get_err(dev).errnum);
+	strela_dev_reset_err(dev);
+
+	/* One over the limit is the caller's mistake. */
+	job = strela_job_submit(dev, kernel, confs, STRELA_JOB_CONFS_MAX + 1);
+	CHECK(!job.valid && strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
+	      "a job over STRELA_JOB_CONFS_MAX was not rejected");
+	strela_dev_reset_err(dev);
+
 	strela_buffer_free_all(dev);
 	strela_kernel_free_all(dev);
 }
@@ -1389,15 +1380,15 @@ static void test_input_stride(int fd)
 
 	for (size_t s = 0; s < ARRAY_SIZE(strides); s++) {
 		__u32 stride = strides[s];
-		__u32 sync = syncobj_new(fd);
+		int sync;
 		struct drm_strela_submit args = {
 			.config = { .handle = config, .count = 80 },
+			.in_fence_fd = -1,
+		};
+		struct drm_strela_run run = {
 			.inputs[0] = { .handle = in, .count = N, .stride = stride },
 			.outputs[0] = { .handle = out, .count = N },
-			.out_syncobj = sync,
 		};
-
-		CHECK(sync != 0, "syncobj_new failed");
 
 		CHECK(gem_sync(fd, in, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0 &&
 		      gem_sync(fd, out, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0,
@@ -1410,11 +1401,12 @@ static void test_input_stride(int fd)
 		      gem_sync(fd, out, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0,
 		      "sync failed: %s", strerror(errno));
 
-		CHECK(strela_submit(fd, &args) == 0,
+		CHECK(strela_submit(fd, &args, &run, 1) == 0,
 		      "stride %u: submit failed: %s", stride, strerror(errno));
-		CHECK(syncobj_wait(fd, sync, 4000), "stride %u: fence never signalled", stride);
-		CHECK(syncobj_status(fd, sync) > 0, "stride %u: the job reported an error", stride);
-		syncobj_put(fd, sync);
+		sync = args.out_fence_fd;
+		CHECK(fence_wait(sync, 4000), "stride %u: fence never signalled", stride);
+		CHECK(fence_status(sync) > 0, "stride %u: the job reported an error", stride);
+		fence_put(sync);
 
 		CHECK(gem_sync(fd, out, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ, 0, BYTES) == 0,
 		      "sync failed: %s", strerror(errno));
@@ -1439,45 +1431,66 @@ static void test_input_stride(int fd)
 static void test_zero_handle(int fd)
 {
 	__u32 config, in, out;
-	struct drm_strela_submit args = { 0 };
+	struct drm_strela_run run = { 0 };
+	struct drm_strela_submit args = {
+		.run_count = 1, .runs = (__u64)(uintptr_t)&run,
+		.in_fence_fd = -1,
+	};
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
-	args.out_syncobj = syncobj_new(fd);
 	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
 	for (int i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		args.inputs[i] = (struct drm_strela_strided_binding){ .handle = in };
-		args.outputs[i] = (struct drm_strela_binding){ .handle = out };
+		run.inputs[i] = (struct drm_strela_strided_binding){ .handle = in };
+		run.outputs[i] = (struct drm_strela_binding){ .handle = out };
 	}
-	args.outputs[STRELA_NUM_IO_COLS - 1].handle = 0;
+	run.outputs[STRELA_NUM_IO_COLS - 1].handle = 0;
 
 	CHECK(ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, &args) < 0,
 	      "submit with a zero handle succeeded");
 	CHECK(errno == ENOENT, "unexpected errno %d (%s)", errno, strerror(errno));
-	syncobj_put(fd, args.out_syncobj);
 }
 
 /* With a count of 0 the stride of a binding is not looked at. */
 static void test_idle_binding(int fd)
 {
 	__u32 config, in, out;
-	struct drm_strela_submit args = { 0 };
+	struct drm_strela_run run = { 0 };
+	struct drm_strela_submit args = {
+		.run_count = 1, .runs = (__u64)(uintptr_t)&run,
+		.in_fence_fd = -1,
+	};
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
-	args.out_syncobj = syncobj_new(fd);
 	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
-	args.inputs[0] = (struct drm_strela_strided_binding){ .handle = in, .count = 8, .stride = 1 };
-	args.outputs[0] = (struct drm_strela_binding){ .handle = out, .count = 8 };
+	run.inputs[0] = (struct drm_strela_strided_binding){ .handle = in, .count = 8, .stride = 1 };
+	run.outputs[0] = (struct drm_strela_binding){ .handle = out, .count = 8 };
 	for (int i = 1; i < STRELA_NUM_IO_COLS; i++) {
-		args.inputs[i] = (struct drm_strela_strided_binding){
+		run.inputs[i] = (struct drm_strela_strided_binding){
 			.handle = in, .stride = ~0u };
-		args.outputs[i] = (struct drm_strela_binding){ .handle = out };
+		run.outputs[i] = (struct drm_strela_binding){ .handle = out };
 	}
 
 	CHECK(ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, &args) == 0,
 	      "submit failed: %s", strerror(errno));
-	CHECK(syncobj_wait(fd, args.out_syncobj, 4000), "fence never signalled");
-	CHECK(syncobj_status(fd, args.out_syncobj) > 0, "the job reported an error");
-	syncobj_put(fd, args.out_syncobj);
+	CHECK(fence_wait(args.out_fence_fd, 4000), "fence never signalled");
+	CHECK(fence_status(args.out_fence_fd) > 0, "the job reported an error");
+	fence_put(args.out_fence_fd);
+}
+
+/* The fence fd is close-on-exec, like any fd the kernel makes for a process. */
+static void test_fence_fd_cloexec(int fd)
+{
+	__u32 config, in, out;
+	int sync;
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	sync = submit(fd, config, in, out);
+	CHECK(sync >= 0, "submit failed: %s", strerror(errno));
+	if (sync < 0)
+		return;
+	CHECK(fcntl(sync, F_GETFD) & FD_CLOEXEC, "the fence fd is not close-on-exec");
+	CHECK(fence_wait(sync, 4000), "fence never signalled");
+	fence_put(sync);
 }
 
 /* The CGRA finishes a job when every output has received its count; what the
@@ -1486,28 +1499,244 @@ static void test_idle_binding(int fd)
  * (DESIGN.md H13). The device must be usable afterwards. */
 static void test_starved_output(int fd)
 {
-	__u32 config, in, out, sync;
-	struct drm_strela_submit args = { 0 };
+	__u32 config, in, out;
+	int sync;
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+	struct drm_strela_run run = { 0 };
 
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
-	args.out_syncobj = syncobj_new(fd);
 	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
-	args.inputs[0] = (struct drm_strela_strided_binding){ .handle = in, .count = 8, .stride = 1 };
-	args.outputs[0] = (struct drm_strela_binding){ .handle = out, .count = 16 };
+	run.inputs[0] = (struct drm_strela_strided_binding){ .handle = in, .count = 8, .stride = 1 };
+	run.outputs[0] = (struct drm_strela_binding){ .handle = out, .count = 16 };
 
-	CHECK(strela_submit(fd, &args) == 0, "submit failed: %s", strerror(errno));
-	CHECK(syncobj_wait(fd, args.out_syncobj, 4000), "fence never signalled");
-	CHECK(syncobj_status(fd, args.out_syncobj) < 0,
+	CHECK(strela_submit(fd, &args, &run, 1) == 0, "submit failed: %s", strerror(errno));
+	CHECK(fence_wait(args.out_fence_fd, 4000), "fence never signalled");
+	CHECK(fence_status(args.out_fence_fd) < 0,
 	      "a job whose output is starved completed");
-	syncobj_put(fd, args.out_syncobj);
+	fence_put(args.out_fence_fd);
 
 	sync = submit(fd, config, in, out);
-	CHECK(sync != 0, "submit after the timeout failed: %s", strerror(errno));
-	if (sync) {
-		CHECK(syncobj_wait(fd, sync, 4000), "device did not recover");
-		CHECK(syncobj_status(fd, sync) > 0, "the next job reported an error");
-		syncobj_put(fd, sync);
+	CHECK(sync >= 0, "submit after the timeout failed: %s", strerror(errno));
+	if (sync >= 0) {
+		CHECK(fence_wait(sync, 4000), "device did not recover");
+		CHECK(fence_status(sync) > 0, "the next job reported an error");
+		fence_put(sync);
 	}
+}
+
+/* A batch loads the config once and executes every run with its own columns:
+ * run r copies input slice r to output slice RUNS-1-r. */
+static void test_batch_runs(int fd)
+{
+	enum { RUNS = 8, N = 16, WORDS = RUNS * N, BYTES = WORDS * STRELA_WORD_SIZE };
+	__u32 config, unused_in, unused_out, in, out;
+	int sync;
+	__u32 *in_ptr, *out_ptr;
+	struct drm_strela_run runs[RUNS] = { 0 };
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+
+	CHECK(make_buffers(fd, &config, &unused_in, &unused_out) == 0,
+	      "gem_new failed: %s", strerror(errno));
+	if (gem_new_mapped(fd, BYTES, &in, (void **)&in_ptr) ||
+	    gem_new_mapped(fd, BYTES, &out, (void **)&out_ptr)) {
+		CHECK(false, "buffer setup failed: %s", strerror(errno));
+		return;
+	}
+
+	CHECK(gem_sync(fd, in, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0 &&
+	      gem_sync(fd, out, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0,
+	      "sync failed: %s", strerror(errno));
+	for (int i = 0; i < WORDS; i++) {
+		in_ptr[i] = 0xb000u + i;
+		out_ptr[i] = 0xdeadbeefu;
+	}
+	CHECK(gem_sync(fd, in, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0 &&
+	      gem_sync(fd, out, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE, 0, BYTES) == 0,
+	      "sync failed: %s", strerror(errno));
+
+	for (int r = 0; r < RUNS; r++) {
+		runs[r].inputs[0] = (struct drm_strela_strided_binding){
+			.handle = in, .offset = r * N, .count = N, .stride = 1,
+		};
+		runs[r].outputs[0] = (struct drm_strela_binding){
+			.handle = out, .offset = (RUNS - 1 - r) * N, .count = N,
+		};
+	}
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+
+	CHECK(strela_submit(fd, &args, runs, RUNS) == 0, "submit failed: %s", strerror(errno));
+	sync = args.out_fence_fd;
+	CHECK(fence_wait(sync, 4000), "fence never signalled");
+	CHECK(fence_status(sync) > 0, "the job reported an error");
+	fence_put(sync);
+
+	CHECK(gem_sync(fd, out, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ, 0, BYTES) == 0,
+	      "sync failed: %s", strerror(errno));
+	for (int r = 0; r < RUNS; r++) {
+		for (int i = 0; i < N; i++) {
+			__u32 want = 0xb000u + r * N + i;
+			__u32 got = out_ptr[(RUNS - 1 - r) * N + i];
+
+			CHECK(got == want, "run %d word %d is 0x%08x, expected 0x%08x",
+			      r, i, got, want);
+		}
+	}
+	CHECK(gem_sync(fd, out, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_READ, 0, BYTES) == 0,
+	      "sync failed: %s", strerror(errno));
+
+	munmap(in_ptr, BYTES);
+	munmap(out_ptr, BYTES);
+}
+
+/* A run that never finishes (H13, as in test_starved_output) fails its whole
+ * batch, although the run before it made progress. The device is usable
+ * afterwards. */
+static void test_batch_starved_run(int fd)
+{
+	enum { RUNS = 3, STARVED = 1 };
+	__u32 config, in, out;
+	int sync;
+	struct drm_strela_run runs[RUNS] = { 0 };
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	for (int r = 0; r < RUNS; r++) {
+		runs[r].inputs[0] = (struct drm_strela_strided_binding){
+			.handle = in, .count = 8, .stride = 1,
+		};
+		runs[r].outputs[0] = (struct drm_strela_binding){
+			.handle = out, .count = r == STARVED ? 16 : 8,
+		};
+	}
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+
+	CHECK(strela_submit(fd, &args, runs, RUNS) == 0, "submit failed: %s", strerror(errno));
+	CHECK(fence_wait(args.out_fence_fd, 4000), "fence never signalled");
+	CHECK(fence_status(args.out_fence_fd) < 0,
+	      "a batch with a starved run completed");
+	fence_put(args.out_fence_fd);
+
+	sync = submit(fd, config, in, out);
+	CHECK(sync >= 0, "submit after the timeout failed: %s", strerror(errno));
+	if (sync >= 0) {
+		CHECK(fence_wait(sync, 4000), "device did not recover");
+		CHECK(fence_status(sync) > 0, "the next job reported an error");
+		fence_put(sync);
+	}
+}
+
+/* One bad run rejects the whole submit, and so do more runs than the limit:
+ * no job is queued and no fence fd comes back. */
+static void test_batch_bad_run(int fd)
+{
+	enum { RUNS = 3 };
+	__u32 config, in, out;
+	struct drm_strela_run runs[RUNS] = { 0 };
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	for (int r = 0; r < RUNS; r++) {
+		runs[r].inputs[0] = (struct drm_strela_strided_binding){
+			.handle = in, .count = 16, .stride = 1,
+		};
+		runs[r].outputs[0] = (struct drm_strela_binding){
+			.handle = out, .count = 16,
+		};
+	}
+	/* Past the end of the output, which GEM rounds up to whole pages. */
+	runs[RUNS - 1].outputs[0].offset = 1 << 20;
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+
+	CHECK(strela_submit(fd, &args, runs, RUNS) < 0 && errno == EINVAL,
+	      "a batch with an out of bounds run was not rejected (errno %d)", errno);
+
+	runs[RUNS - 1].outputs[0].offset = 0;
+	args.run_count = DRM_STRELA_MAX_RUNS + 1;
+	CHECK(ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, &args) < 0 && errno == EINVAL,
+	      "%u runs were not rejected (errno %d)", args.run_count, errno);
+
+	CHECK(args.out_fence_fd == -1, "a rejected submit returned a fence fd");
+}
+
+/* A submit with no runs is a job too, which completes without reaching the
+ * device. */
+static void test_batch_empty(int fd)
+{
+	__u32 config, in, out;
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+
+	CHECK(ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, &args) == 0,
+	      "an empty submit failed: %s", strerror(errno));
+	CHECK(fence_wait(args.out_fence_fd, 2000), "the empty job never signalled");
+	CHECK(fence_status(args.out_fence_fd) > 0,
+	      "the empty job reports status %d", fence_status(args.out_fence_fd));
+	fence_put(args.out_fence_fd);
+}
+
+/* An empty job never reaches the device, but it still takes its turn: in the
+ * queue suite a run takes about 100 ms, so the empty job submitted behind one
+ * must still be pending right after the submit. */
+static void test_batch_empty_waits_its_turn(int fd)
+{
+	__u32 config, in, out;
+	int slow;
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	slow = submit(fd, config, in, out);
+	CHECK(slow >= 0, "submit failed: %s", strerror(errno));
+	if (slow < 0)
+		return;
+
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+	CHECK(ioctl(fd, DRM_IOCTL_STRELA_SUBMIT, &args) == 0,
+	      "an empty submit failed: %s", strerror(errno));
+
+	CHECK(!fence_wait(args.out_fence_fd, 0),
+	      "the empty job signalled before the job ahead of it");
+	CHECK(fence_wait(args.out_fence_fd, 2000), "the empty job never signalled");
+	CHECK(fence_wait(slow, 0), "the empty job signalled before the job ahead of it");
+	CHECK(fence_status(args.out_fence_fd) > 0,
+	      "the empty job reports status %d", fence_status(args.out_fence_fd));
+
+	fence_put(args.out_fence_fd);
+	fence_put(slow);
+}
+
+/* The timeout bounds a run, not a batch: in the queue suite a run takes about
+ * 100 ms, so 8 of them add up to more than STRELA_JOB_TIMEOUT_MS (500 ms), and
+ * the batch still completes. */
+static void test_batch_longer_than_timeout(int fd)
+{
+	enum { RUNS = 8, TIMEOUT_MS = 500 };
+	__u32 config, in, out;
+	struct drm_strela_run runs[RUNS] = { 0 };
+	struct drm_strela_submit args = { .in_fence_fd = -1 };
+	long start, elapsed;
+
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+	for (int r = 0; r < RUNS; r++) {
+		runs[r].inputs[0] = (struct drm_strela_strided_binding){
+			.handle = in, .count = 16, .stride = 1,
+		};
+		runs[r].outputs[0] = (struct drm_strela_binding){
+			.handle = out, .count = 16,
+		};
+	}
+	args.config = (struct drm_strela_binding){ .handle = config, .count = 80 };
+
+	start = now_ms();
+	CHECK(strela_submit(fd, &args, runs, RUNS) == 0, "submit failed: %s", strerror(errno));
+	CHECK(fence_wait(args.out_fence_fd, 8000), "fence never signalled");
+	elapsed = now_ms() - start;
+	CHECK(fence_status(args.out_fence_fd) > 0,
+	      "the batch was cancelled after %ld ms", elapsed);
+	CHECK(elapsed > TIMEOUT_MS,
+	      "the batch took only %ld ms, too short to say anything", elapsed);
+	fence_put(args.out_fence_fd);
 }
 
 
@@ -1520,7 +1749,7 @@ static void test_lib_job_resource_exhaustion(int fd) {
 	strela_conf conf = {0};
 
 	for (int i = 0; i < 200; i++) {
-		strela_job job = strela_job_config(dev, kernel, &conf);
+		strela_job job = strela_job_submit(dev, kernel, &conf, 1);
 		CHECK(job.valid, "job not valid");
 		strela_job_free(dev, job);
 	}
@@ -1531,14 +1760,15 @@ static void test_lib_job_resource_exhaustion(int fd) {
 	{
 		strela_job job = {0};
 		for (int i = 0; i < 200; i++) {
-			job = strela_job_config(dev, kernel, &conf);
+			job = strela_job_submit(dev, kernel, &conf, 1);
 			(void) job;
 		}
-		CHECK(!job.valid, "job shold not be valid");
+		CHECK(!job.valid && strela_dev_get_err(dev).errnum == -STRELA_ERR_NO_MEM,
+		      "jobs were submitted with every slot taken");
 	}
 
-	/* We purposefully don't clean the jobs and leave them unconfigured
-	 * strela_dev_init should clean jobs. */
+	/* We purposefully don't free the jobs: strela_dev_init waits for them and
+	 * frees them. */
 	dev = strela_dev_init(strela_minor(fd));
 
 	{
@@ -1546,7 +1776,7 @@ static void test_lib_job_resource_exhaustion(int fd) {
 		strela_kernel kernel = strela_kernel_alloc(dev);
 		strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
 
-		strela_job job = strela_job_config(dev, kernel, &conf);
+		strela_job job = strela_job_submit(dev, kernel, &conf, 1);
 		CHECK(job.valid, "job not valid");
 		strela_job_free(dev, job);
 	}
@@ -1562,39 +1792,34 @@ test_lib_job_submit_and_wait(int fd) {
 	strela_conf conf = {0};
 
 	for (int i = 0; i < 10; i++) {
-		strela_job job = strela_job_config(dev, kernel, &conf);
-		CHECK(job.valid, "job not valid");
-		/* A job can run again once it is done, but not while it runs. */
-		for (int run = 0; run < 3; run++) {
-			strela_job_submit(dev, job);
-			CHECK(strela_dev_ok(dev), "could not submit job (run %d)", run);
-			strela_job_submit(dev, job);
-			CHECK(!strela_dev_ok(dev), "a running job was submitted again");
-			strela_dev_reset_err(dev);
-			CHECK(strela_job_wait(dev, job, 2000), "job did not finish (run %d)", run);
-			CHECK(strela_job_poll(dev, job) == STRELA_JOB_OK, "job failed (run %d)", run);
-		}
+		strela_job job = strela_job_submit(dev, kernel, &conf, 1);
+		CHECK(job.valid, "could not submit job %d", i);
+		CHECK(strela_job_wait(dev, job, 2000) == STRELA_JOB_OK, "job %d failed", i);
+		/* A finished job keeps its result until it is freed. */
+		CHECK(strela_job_wait(dev, job, 0) == STRELA_JOB_OK,
+		      "job %d lost its result", i);
 		strela_job_free(dev, job);
+		CHECK(strela_job_wait(dev, job, 0) == STRELA_JOB_FAILED
+		      && strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
+		      "a freed job %d was waited on", i);
+		strela_dev_reset_err(dev);
 	}
 
 	strela_job jobs[10] = {0};
 	for (int i = 0; i < 10; i++) {
-		jobs[i] = strela_job_config(dev, kernel, &conf);
-		CHECK(strela_dev_ok(dev), "could not config job %d", i);
-	}
-	for (int i = 0; i < 10; i++) {
-		strela_job_submit(dev, jobs[i]);
+		jobs[i] = strela_job_submit(dev, kernel, &conf, 1);
 		CHECK(strela_dev_ok(dev), "could not submit job %d", i);
 	}
 	for (int i = 0; i < 10; i++) {
-		bool done = strela_job_wait(dev, jobs[i], 2000);
-		CHECK(done, "job %d did not finish", i);
+		CHECK(strela_job_wait(dev, jobs[i], 2000) == STRELA_JOB_OK,
+		      "job %d did not complete", i);
+		strela_job_free(dev, jobs[i]);
 	}
 }
 
-/* Freeing a kernel never fails, whatever jobs still name it. One in the driver
- * is waited for, and every one is orphaned: it refuses to be submitted, first
- * time or again, since by then the kernel's slot may hold another kernel. */
+/* Freeing a kernel never fails, whatever jobs still name it: one still in the
+ * driver is waited for, since the driver reads the kernel when the job runs,
+ * and the kernel's slot may be reused right after the free. */
 static void
 test_lib_kernel_free_with_jobs(int fd) {
 	strela_dev *dev = strela_dev_init(strela_minor(fd));
@@ -1606,60 +1831,26 @@ test_lib_kernel_free_with_jobs(int fd) {
 	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
 	CHECK(strela_dev_ok(dev), "initialization failed");
 
-	/* Configured: orphaned, and still so once the slot holds a new kernel. */
-	job = strela_job_config(dev, kernel, &conf);
+	/* In the driver: the free returns once the job is done, and the job
+	 * keeps its result. */
+	job = strela_job_submit(dev, kernel, &conf, 1);
 	strela_kernel_free(dev, kernel);
-	CHECK(strela_dev_ok(dev), "freeing a kernel that a configured job names failed");
+	CHECK(strela_dev_ok(dev), "freeing a kernel that a submitted job names failed");
+	CHECK(strela_job_wait(dev, job, 0) == STRELA_JOB_OK,
+	      "the job was not finished, or lost its result, when its kernel was freed");
+	strela_job_free(dev, job);
+
 	reused = strela_kernel_alloc(dev);
 	CHECK(reused.handle == kernel.handle, "the kernel's slot was not reused");
 	strela_kernel_set(dev, reused, bypass_kernel_bitstream);
-	strela_job_submit(dev, job);
-	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
-	      "a job whose kernel was freed was submitted");
-	strela_dev_reset_err(dev);
-	strela_job_free(dev, job);
-	CHECK(strela_dev_ok(dev), "an orphaned job could not be freed");
-
-	/* Orphaning belongs to the job: a new one on the reused slot runs. */
 	CHECK(lib_run(dev, reused, &conf) == STRELA_JOB_OK,
 	      "a job on the reused kernel did not complete");
 
-	/* Submitted: the free returns once the job is out of the driver, and the
-	 * job keeps its result but does not run again. */
-	job = strela_job_config(dev, reused, &conf);
-	strela_job_submit(dev, job);
-	strela_kernel_free(dev, reused);
-	CHECK(strela_dev_ok(dev), "freeing a kernel that a submitted job names failed");
-	CHECK(strela_job_poll(dev, job) == STRELA_JOB_OK,
-	      "the job was not finished, or lost its result, when its kernel was freed");
-	strela_job_submit(dev, job);
-	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
-	      "a job whose kernel was freed while it ran was submitted again");
-	strela_dev_reset_err(dev);
-	strela_job_free(dev, job);
-
-	/* Done: does not run again once its kernel is freed. */
-	kernel = strela_kernel_alloc(dev);
-	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
-	job = strela_job_config(dev, kernel, &conf);
-	strela_job_submit(dev, job);
-	CHECK(strela_job_wait(dev, job, 2000), "the job did not finish");
-	strela_kernel_free(dev, kernel);
-	strela_job_submit(dev, job);
-	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
-	      "a finished job whose kernel was freed was submitted again");
-	strela_dev_reset_err(dev);
-	strela_job_free(dev, job);
-
-	/* Freeing every kernel orphans too. */
-	kernel = strela_kernel_alloc(dev);
-	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
-	job = strela_job_config(dev, kernel, &conf);
+	/* Freeing every kernel waits too. */
+	job = strela_job_submit(dev, reused, &conf, 1);
 	strela_kernel_free_all(dev);
-	strela_job_submit(dev, job);
-	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
-	      "a job was submitted after freeing every kernel");
-	strela_dev_reset_err(dev);
+	CHECK(strela_job_wait(dev, job, 0) == STRELA_JOB_OK,
+	      "the job was not finished when every kernel was freed");
 	strela_job_free(dev, job);
 	CHECK(strela_dev_ok(dev), "the library failed: %d", strela_dev_get_err(dev).errnum);
 }
@@ -1685,9 +1876,9 @@ test_lib_kernel_double_free(int fd) {
 	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
 	      "a freed kernel was written");
 	strela_dev_reset_err(dev);
-	job = strela_job_config(dev, kernel, &conf);
+	job = strela_job_submit(dev, kernel, &conf, 1);
 	CHECK(!job.valid && strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
-	      "a job was configured with a freed kernel");
+	      "a job was submitted with a freed kernel");
 	strela_dev_reset_err(dev);
 
 	/* A slot in the pool twice would be handed out to both of the next two
@@ -1811,7 +2002,12 @@ static const struct test core_tests[] = {
 	{ "bad handle is rejected cleanly", test_bad_handle },
 	{ "a zero handle is rejected", test_zero_handle },
 	{ "an idle binding ignores its stride", test_idle_binding },
+	{ "the fence fd is close-on-exec", test_fence_fd_cloexec },
 	{ "a starved output times out", test_starved_output },
+	{ "a batch executes every run", test_batch_runs },
+	{ "a starved run fails its batch", test_batch_starved_run },
+	{ "a batch with a bad run is rejected whole", test_batch_bad_run },
+	{ "an empty batch completes", test_batch_empty },
 	{ "two processes share a device", test_two_processes },
 	{ "jobs chained by fences run in order", test_fence_chain },
 	{ "the CPU's cache does not overwrite device output",
@@ -1824,6 +2020,8 @@ static const struct test queue_tests[] = {
 	{ "devices are independent", test_devices_are_independent },
 	{ "job waits for an in-fence", test_in_fence },
 	{ "bad in-fence is rejected", test_in_fence_bad_handle },
+	{ "a batch longer than the timeout completes", test_batch_longer_than_timeout },
+	{ "an empty batch waits for the jobs ahead of it", test_batch_empty_waits_its_turn },
 	{ "work left in flight at unload", test_leave_work_queued },
 };
 
@@ -1838,10 +2036,11 @@ static const struct test library_tests[] = {
 	{ "memory can be exhausted",  test_lib_allocator_exhaustion },
 	{ "freeing all kernels frees each once",  test_lib_kernel_free_all },
 	{ "four way bypass",  test_lib_bypass },
+	{ "a library job runs a batch",  test_lib_batch },
 	{ "syncs leave neighbours and headers alone",  test_lib_sync_stress },
 	{ "basic job system resource exhaustion" , test_lib_job_resource_exhaustion },
 	{ "submit and wait for some jobs", test_lib_job_submit_and_wait },
-	{ "freeing a kernel waits for or orphans its jobs", test_lib_kernel_free_with_jobs },
+	{ "freeing a kernel waits for its jobs", test_lib_kernel_free_with_jobs },
 	{ "a kernel is freed once", test_lib_kernel_double_free },
 	// { "test partial relu",  test_lib_partial_relu },
 };

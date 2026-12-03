@@ -366,42 +366,89 @@ hardware ignores that field (H12), but still requires the offset to be inside
 the buffer, so the address register never points outside it.
 
 `strela_submit()` in the tests keeps a small spare buffer and points every
-binding the caller left zeroed at it. libstrela needs none: `strela_job_config()`
-gives all eight columns the tensors buffer, so an unused member of
+binding the caller left zeroed at it. libstrela needs none: `strela_job_submit()`
+gives all eight columns of every run the tensors buffer, so an unused member of
 `strela_conf` is that handle with a count of 0.
 
 The one arrangement that does not work is half a column: an output asking for
 more words than its input sends never completes (H13). The simulator models
 that, by leaving such a job for the timeout.
 
-### D11 — Fences are sync objects, in and out
-`DRM_IOCTL_STRELA_SUBMIT` takes two sync object handles: `out_syncobj` receives
-the job's completion fence (`drm_syncobj_replace_fence()`), and `in_syncobj`,
-when `DRM_STRELA_SUBMIT_WAIT_SYNCOBJ` is set, becomes a dependency through
-`drm_sched_job_add_syncobj_dependency()`. Userspace creates and waits with the
-core ioctls (`DRM_IOCTL_SYNCOBJ_CREATE`, `_WAIT`), so the driver contains no fd
-plumbing at all.
+### D11 — Fences are sync_file fds, in and out
+`DRM_IOCTL_STRELA_SUBMIT` returns the job's completion fence as a `sync_file` fd
+in `out_fence_fd`, and takes another job's as `in_fence_fd` (-1 for none), which
+becomes a dependency through `sync_file_get_fence()` and
+`drm_sched_job_add_dependency()`. There are no sync objects and no flags: the
+driver does not set `DRIVER_SYNCOBJ`.
 
-An earlier version returned a `sync_file` fd instead. Sync objects were chosen
-because they make the driver smaller — no `get_unused_fd_flags()`,
-`sync_file_create()`, `fd_install()` or their error paths — and because timeline
-points are a natural extension later. Three consequences to know:
+The driver went from a returned fd to sync objects only, to keep
+`get_unused_fd_flags()`, `sync_file_create()` and `fd_install()` out of it, and
+back. With sync objects libstrela, which waits on an fd and reads the job's
+status from it, needed three ioctls to submit (`SYNCOBJ_CREATE`, `SUBMIT`,
+`SYNCOBJ_HANDLE_TO_FD`), and the export, the last of them, could fail with the
+job already running. An fd also does what sync objects were there for, with
+fewer calls:
 
-- **A wait does not report failure.** `drm_syncobj` never looks at
-  `fence->error`, so `SYNCOBJ_WAIT` says only "signalled". To see that a job
-  failed, export the object with
-  `DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE` and read `SYNC_IOC_FILE_INFO`
-  — which is what the timeout test does. A driver-side status query would be the
-  alternative, at the cost of more code.
-- **Handles are per open file.** Passing a fence to another device needs
-  `HANDLE_TO_FD` then `FD_TO_HANDLE`; a sync_file fd crossed devices by itself.
-- **IREE needs an fd** for its proactor, so it must export one per submit
-  (`EXPORT_SYNC_FILE`) or register an eventfd (`SYNCOBJ_EVENTFD`). The work moved
-  out of the kernel rather than disappearing.
+- **A wait does not report failure; the status does.** `poll()` says only
+  "signalled"; `SYNC_IOC_FILE_INFO` gives 1 or the job's negative errno
+  (`-ECANCELED` after a timeout). Sync objects needed an export to a sync_file
+  for this.
+- **An fd works on any device.** A job on one device waits on a job of another
+  by passing its fence fd; sync object handles are per open file and needed
+  `HANDLE_TO_FD` then `FD_TO_HANDLE`.
+- **A waiter that needs an fd**, such as IREE's proactor, has one.
 
-A **flag** marks the in-fence field as meaningful rather than a sentinel value,
-because the ioctl layer zero-fills the tail of a short struct from older
-userspace and handle 0 would otherwise be ambiguous.
+What is given up is timeline sync objects, which nothing uses (see the
+roadmap). Each fence in flight is an fd, which at libstrela's 16 jobs per
+device is nowhere near any limit.
+
+A submit succeeds or fails as a whole, and on error `out_fence_fd` is -1:
+
+- **Everything that can fail runs before `drm_sched_job_arm()`,** the point
+  after which the job must be pushed: getting the in-fence, and reserving the
+  out fd, so running out of fds (`EMFILE`) queues nothing.
+- **Except `sync_file_create()`,** which needs the fence, and the fence exists
+  only once the job is armed: there is no making the file first and attaching
+  the fence later (etnaviv has the same gap, and says so). On its `ENOMEM` the
+  job is pushed anyway and the ioctl waits for its fence before returning the
+  error. An error therefore always means that nothing of the submit is still
+  running, which is what lets userspace free its buffers on any error.
+
+A job in libstrela is then a slot with an fd: one `SUBMIT`, `poll()` and
+`SYNC_IOC_FILE_INFO` to wait, `close()` to free.
+
+### D13 — A job is a batch of runs
+A submit carries one config and an array of up to `DRM_STRELA_MAX_RUNS` runs,
+each the eight column bindings of one exec. `run_job()` loads the config and
+programs run 0; each exec-done interrupt programs the next run's columns and
+restarts exec, without touching the config (H9); the fence signals after the
+last run. An IREE dispatch is one submit, whatever its number of workgroups.
+
+Before, every workgroup was its own submit, and paid for it: a job and fence
+allocation, nine buffer lookups, a CONFIG phase with its interrupt, a
+`drm_sched` hand-off to start the next job, and seven syscalls in libstrela.
+Now all of that is per dispatch. Config caching within a dispatch, and starting
+the next exec from the interrupt, come with it, and the driver needed neither
+a FIFO of its own nor a larger `credit_limit`.
+
+Consequences:
+
+- **Bindings are resolved once per buffer.** `strela_job_bo()` keeps one
+  reference per distinct handle in an xarray, so a batch costs as many lookups as
+  it names buffers (libstrela: two), not nine per run. One bad binding in any run
+  rejects the whole submit.
+- **The timeout bounds a run, not a job.** `drm_sched` times a whole job, and a
+  long dispatch of short runs can exceed `STRELA_JOB_TIMEOUT_MS`. The timeout
+  handler compares the current run with the one it saw last time: if it moved,
+  the job is put back on the pending list and the timer rearmed, as
+  `etnaviv_sched_timedout_job()` does. Only a run that makes no progress for a
+  whole timeout resets the device, and it cancels the rest of the job.
+- **A submit with no runs is a job that never reaches the device.** It goes
+  through the scheduler like any other, and `strela_run_job()` signals its
+  fence without touching the hardware. So it signals only after every earlier
+  job on the file and after its in-fence, never ahead of them. An already
+  signalled stub fence would have been simpler, but it would have broken that
+  order. libstrela accepts an empty job too.
 
 ### D10 — Simulation is a mode of the same driver
 `sim_dev_count=N` registers N platform devices with no device-tree node;
@@ -448,7 +495,8 @@ interrupts testable without an FPGA — including the whole IREE stack.
 | Context | Code | May sleep? |
 |---|---|---|
 | process | ioctls, `strela_job_fini` | yes |
-| hard IRQ / timer | `strela_irq`, `strela_sim_irq` → `strela_job_phase_done` | no |
+| hard IRQ | `strela_irq_handler` → `strela_job_phase_done`, which also starts the next exec | no |
+| unbound workqueue | `strela_sim_work` → `strela_job_phase_done` (simulation) | yes, but not inside `phase_done` |
 | scheduler workqueue | `run_job`, `free_job` | yes |
 | timeout workqueue | `timedout_job` | yes |
 
@@ -461,6 +509,10 @@ interrupts testable without an FPGA — including the whole IREE stack.
   or by `strela_job_abort()` (timeout and removal). A job must be off
   `sdev->active` before anything finishes or frees it.
 - `job->phase` is only meaningful while the job is active.
+- The address and size registers are written with `writel_relaxed`, and only
+  the `CTRL` commands use `writel`. On this Cortex-A9 with its PL310, each
+  `writel` is a full barrier. The barrier of the command's `writel` orders the
+  register writes and every CPU write to memory before the device starts.
 
 ---
 
@@ -482,8 +534,8 @@ per suite, each time with that suite's parameters:
 
 | Suite | Module parameters | Covers |
 |---|---|---|
-| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, a starved output, two processes |
-| `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fences across devices, and leaving work in flight for teardown to fail |
+| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), two processes |
+| `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fence fds across devices, a bad in-fence, a batch longer than the timeout, an empty batch waiting for the job ahead of it, and leaving work in flight for teardown to fail |
 | `timeout` | `sim_job_delay_us=900000` | jobs exceeding the 500 ms timeout |
 | `library` | `sim_dev_count=2` | libstrela on top of the driver |
 | `allocator` | `sim_dev_count=1` (unused) | libstrela's free list alone: random allocations at alignments up to a page, checked for overlaps and for coalescing back into one block. `test_strela2 allocator <seed>` replays a run |
@@ -520,9 +572,9 @@ Roughly in the order I would do them.
    with the job and be applied by the driver around execution, which is where
    IREE's `stream.cmd.flush` should eventually land, instead of a separate ioctl
    round trip.
-2. **Out-fences into `drm_syncobj`.** In-fences are done (D11); timeline syncobjs
-   would be the next step if IREE's timeline semaphores start mattering more than
-   one-shot fds.
+2. **Timeline sync objects.** Fences are one-shot sync_file fds (D11). Timeline
+   sync objects would be the next step if IREE's timeline semaphores start
+   mattering more than one-shot fds.
 3. **Runtime side of the IREE flush work.** `hal.command_buffer.flush_buffer`
    exists in the compiler but has no runtime export, so any module using it fails
    to load. See the IREE-side notes.
@@ -533,10 +585,11 @@ Roughly in the order I would do them.
 5. **Submission is unbounded.** See D5: nothing limits how much a client can
    queue, so a submit loop can pin arbitrary memory. A byte budget rather than a
    job count would be the honest bound.
-6. **Config caching.** H9 is verified (section 1): a job whose configuration is
-   already loaded can skip CONFIG. Keep the last loaded config (object, offset,
-   size) in `strela_device`, start such jobs straight in EXEC, and forget it in
-   `strela_hw_stop()`, on timeout, and on `STRELA_GEM_SYNC` of that object.
+6. **Config caching across jobs.** Within a job the config is loaded once (D13).
+   Across jobs, a job whose configuration is already loaded could skip CONFIG
+   too: keep the last loaded config (object, offset, size) in `strela_device`,
+   start such jobs straight in EXEC, and forget it in `strela_hw_stop()`, on
+   timeout, and on `STRELA_GEM_SYNC` of that object.
 7. **`queue_dealloca` and friends in the IREE HAL driver** are still
    `UNIMPLEMENTED`, and `dispatch`/`copy_buffer`/`queue_execute` there are no-ops.
 8. **Error reporting per job.** The hardware may be able to report how many words

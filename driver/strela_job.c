@@ -2,17 +2,21 @@
 /* Jobs: validating a submit, handing it to the scheduler, and reporting back.
  *
  * drm_sched owns the queue, the ordering, the timeout and the job lifetime.
- * What is left here is starting a job on the hardware and saying when it is
- * done. */
+ * What is left here is starting a job on the hardware, moving it from one run
+ * to the next, and saying when it is done. */
 
 #include <linux/dma-fence.h>
+#include <linux/file.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
+#include <linux/sync_file.h>
+#include <linux/uaccess.h>
+#include <linux/xarray.h>
 
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_print.h>
-#include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
 
 #include "strela_core.h"
@@ -29,13 +33,14 @@
 
 static void strela_job_put_bindings(struct strela_job *job)
 {
-	int i;
+	struct drm_gem_object *obj;
+	unsigned long handle;
 
-	drm_gem_object_put(job->config.obj);
-	for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		drm_gem_object_put(job->inputs[i].obj);
-		drm_gem_object_put(job->outputs[i].obj);
+	xa_for_each(&job->bos, handle, obj) {
+		drm_gem_object_put(obj);
 	}
+	xa_destroy(&job->bos);
+	kvfree(job->runs);
 }
 
 /* Called by whichever backend finished a phase: the interrupt handler for real
@@ -43,6 +48,7 @@ static void strela_job_put_bindings(struct strela_job *job)
 void strela_job_phase_done(struct strela_device *sdev,
 				  enum strela_job_phase finished_phase)
 {
+	struct strela_job *job;
 	unsigned long flags;
 
 	spin_lock_irqsave(&sdev->lock, flags);
@@ -53,21 +59,35 @@ void strela_job_phase_done(struct strela_device *sdev,
 		return;
 	}
 
+	job = sdev->active;
+
 	switch (finished_phase) {
 	case STRELA_JOB_PHASE_CONFIG:
 		/* The CGRA is configured over the data lines, so the state has
 		 * to be cleared before execution starts. */
-		sdev->active->phase = STRELA_JOB_PHASE_EXEC;
+		job->phase = STRELA_JOB_PHASE_EXEC;
 		strela_hw_start(sdev, STRELA_JOB_PHASE_EXEC);
 		break;
 	case STRELA_JOB_PHASE_EXEC:
+		/* The configuration is still loaded: only the columns change
+		 * from one run to the next. */
+		if (job->run + 1 < job->run_count) {
+			WRITE_ONCE(job->run, job->run + 1);
+			/* This starts the next "run" with a different DMA configuration.
+			 * This will then will make another interrupt fire; it is a bit like
+			 * setting a timer that calls us again. */
+			strela_hw_program_run(sdev, &job->runs[job->run]);
+			strela_hw_start(sdev, STRELA_JOB_PHASE_EXEC);
+			break;
+		}
+
 		/* TODO: post-sync (invalidate) the ranges the job wrote before
 		 * telling anyone it is finished.
 		 *
 		 * Signalled with the lock still held (it is the fence's lock
 		 * too), so whoever takes it next cannot find this job half
 		 * finished. */
-		dma_fence_signal_locked(sdev->active->hw_fence);
+		dma_fence_signal_locked(job->hw_fence);
 		sdev->active = NULL;
 		break;
 	}
@@ -96,18 +116,28 @@ static struct dma_fence *strela_run_job(struct drm_sched_job *base)
 	struct strela_device *sdev = job->sdev;
 	unsigned long flags;
 
+	/* A job with no runs never touches the device: it is done as soon as
+	 * its turn comes. It still waits for its turn, so its fence signals
+	 * after every earlier job and after its in-fence, as any job's does. */
+	if (!job->run_count) {
+		dma_fence_signal(job->hw_fence);
+		return dma_fence_get(job->hw_fence);
+	}
+
 	spin_lock_irqsave(&sdev->lock, flags);
 
 	/* The scheduler must not hand us a second job while one is on the device. */
 	drm_WARN_ON(&sdev->drm, sdev->active);
 
 	job->phase = STRELA_JOB_PHASE_CONFIG;
+	job->run = 0;
 	sdev->active = job;
 
 	/* TODO: pre-sync (flush) the ranges this job reads, so the compiler's
 	 * stream.cmd.flush maps onto the job instead of a separate ioctl. */
 
-	strela_hw_program(sdev, job);
+	strela_hw_program_config(sdev, &job->config);
+	strela_hw_program_run(sdev, &job->runs[0]);
 	strela_hw_start(sdev, STRELA_JOB_PHASE_CONFIG);
 	spin_unlock_irqrestore(&sdev->lock, flags);
 
@@ -136,8 +166,21 @@ static enum drm_gpu_sched_stat strela_timedout_job(struct drm_sched_job *base)
 {
 	struct strela_job *job = to_strela_job(base);
 	struct strela_device *sdev = job->sdev;
+	u32 run = READ_ONCE(job->run);
 
-	drm_err(&sdev->drm, "job %llu timed out\n", job->hw_fence->seqno);
+	/* A run finished since the last look: a long job, not a hung one.
+	 * Put it back where drm_sched_job_timedout() took it from, and the
+	 * timer is rearmed (as etnaviv_sched_timedout_job() does). */
+	if (run != job->run_at_timeout) {
+		job->run_at_timeout = run;
+		spin_lock(&sdev->sched.job_list_lock);
+		list_add(&base->list, &sdev->sched.pending_list);
+		spin_unlock(&sdev->sched.job_list_lock);
+		return DRM_GPU_SCHED_STAT_NOMINAL;
+	}
+
+	drm_err(&sdev->drm, "job %llu timed out in run %u of %u\n",
+		job->hw_fence->seqno, run, job->run_count);
 
 	drm_sched_stop(&sdev->sched, base);
 	strela_job_abort(sdev);
@@ -228,29 +271,52 @@ static int strela_binding_check(u64 obj_size,
 	return 0;
 }
 
-/* Resolve one binding and take a reference on its buffer object, which is
- * released when the job is freed. This is what stops a buffer from going away
- * under a queued job.
+/* The buffer object a handle names. The job takes one reference per distinct
+ * object, released when the job is freed: that is what stops a buffer from
+ * going away under a queued job. A batch names the same few objects in every
+ * run, so each is looked up once. */
+static struct drm_gem_object *strela_job_bo(struct strela_job *job,
+					    struct drm_file *file_priv,
+					    u32 handle)
+{
+	struct drm_gem_object *obj = xa_load(&job->bos, handle);
+	int ret;
+
+	if (obj)
+		return obj;
+
+	obj = drm_gem_object_lookup(file_priv, handle);
+	if (!obj)
+		return ERR_PTR(-ENOENT);
+
+	ret = xa_err(xa_store(&job->bos, handle, obj, GFP_KERNEL));
+	if (ret) {
+		drm_gem_object_put(obj);
+		return ERR_PTR(ret);
+	}
+	return obj;
+}
+
+/* Resolve one binding against its buffer.
  *
  * Every binding names a buffer, a column that moves nothing included: that one
  * has a count of 0. The address registers therefore only ever hold addresses
  * the client owns. */
-static int strela_strided_binding_get(struct drm_file *file_priv,
+static int strela_strided_binding_get(struct strela_job *job,
+				      struct drm_file *file_priv,
 				      const struct drm_strela_strided_binding *src,
 				      struct strela_binding *dst)
 {
 	struct drm_gem_object *obj;
 	int ret;
 
-	obj = drm_gem_object_lookup(file_priv, src->handle);
-	if (!obj)
-		return -ENOENT;
+	obj = strela_job_bo(job, file_priv, src->handle);
+	if (IS_ERR(obj))
+		return PTR_ERR(obj);
 
 	ret = strela_binding_check(obj->size, src);
-	if (ret) {
-		drm_gem_object_put(obj);
+	if (ret)
 		return ret;
-	}
 
 	dst->obj = obj;
 	dst->offset = src->offset;
@@ -259,7 +325,8 @@ static int strela_strided_binding_get(struct drm_file *file_priv,
 }
 
 /* The config and the outputs have no stride: they are contiguous words. */
-static int strela_binding_get(struct drm_file *file_priv,
+static int strela_binding_get(struct strela_job *job,
+			      struct drm_file *file_priv,
 			      const struct drm_strela_binding *src,
 			      struct strela_binding *dst)
 {
@@ -267,7 +334,49 @@ static int strela_binding_get(struct drm_file *file_priv,
 		src->handle, src->offset, src->count, 1
 	};
 
-	return strela_strided_binding_get(file_priv, &strided, dst);
+	return strela_strided_binding_get(job, file_priv, &strided, dst);
+}
+
+/* Resolve the config and every run. One bad binding rejects the whole job. */
+static int strela_job_get_bindings(struct strela_job *job,
+				   struct drm_file *file_priv,
+				   const struct drm_strela_binding *config,
+				   const struct drm_strela_run *src_runs,
+				   u32 run_count)
+{
+	u32 r;
+	int i, ret;
+
+	ret = strela_binding_get(job, file_priv, config, &job->config);
+	if (ret)
+		return ret;
+
+	job->runs = kvcalloc(run_count, sizeof(*job->runs), GFP_KERNEL);
+	if (!job->runs)
+		return -ENOMEM;
+	job->run_count = run_count;
+
+	for (r = 0; r < run_count; r++) {
+		const struct drm_strela_run *src = &src_runs[r];
+		struct strela_run *dst = &job->runs[r];
+
+		for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
+			ret = strela_strided_binding_get(job, file_priv,
+							 &src->inputs[i],
+							 &dst->inputs[i]);
+			if (ret)
+				return ret;
+			dst->input_strides[i] = src->inputs[i].stride;
+
+			ret = strela_binding_get(job, file_priv,
+						 &src->outputs[i],
+						 &dst->outputs[i]);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
 }
 
 int strela_submit_ioctl(struct drm_device *drm, void *data,
@@ -276,23 +385,47 @@ int strela_submit_ioctl(struct drm_device *drm, void *data,
 	struct strela_device *sdev = to_strela_device(drm);
 	struct strela_file_priv *priv = to_strela_file_priv(file_priv);
 	struct drm_strela_submit *args = data;
-	struct drm_syncobj *out_syncobj;
+	struct drm_strela_run *src_runs;
+	struct sync_file *sync_file;
+	struct dma_fence *finished;
 	struct strela_job *job;
-	int i, ret;
+	int out_fence_fd;
+	int ret;
 	unsigned long flags;
 
-	if ((args->flags & ~DRM_STRELA_SUBMIT_WAIT_SYNCOBJ) || args->pad)
+	/* Every error returns -1, also the ones before the fd is reserved. */
+	args->out_fence_fd = -1;
+	/* No runs is a job too (see strela_run_job()). The allocations below
+	 * then return ZERO_SIZE_PTR, which kvfree() takes. */
+	if (args->run_count > DRM_STRELA_MAX_RUNS)
 		return -EINVAL;
 
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
-	if (!job)
+	src_runs = kvmalloc_array(args->run_count, sizeof(*src_runs), GFP_KERNEL);
+	if (!src_runs)
 		return -ENOMEM;
+	if (copy_from_user(src_runs, u64_to_user_ptr(args->runs),
+			   array_size(args->run_count, sizeof(*src_runs)))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	job->sdev = sdev;
+	xa_init(&job->bos);
+
+	ret = strela_job_get_bindings(job, file_priv, &args->config, src_runs,
+				      args->run_count);
+	if (ret)
+		goto err_put;
 
 	job->hw_fence = kzalloc(sizeof(*job->hw_fence), GFP_KERNEL);
 	if (!job->hw_fence) {
 		ret = -ENOMEM;
-		goto err_free;
+		goto err_put;
 	}
 
 	spin_lock_irqsave(&sdev->lock, flags);
@@ -305,54 +438,60 @@ int strela_submit_ioctl(struct drm_device *drm, void *data,
 	if (ret)
 		goto err_fence_put;
 
-	if (args->flags & DRM_STRELA_SUBMIT_WAIT_SYNCOBJ) {
+	if (args->in_fence_fd != -1) {
 		/* The scheduler holds the job back until that fence signals, so
-		 * a job can wait on work finished elsewhere. Point 0: binary
-		 * sync objects for now, timeline points later. */
-		ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv,
-							   args->in_syncobj, 0);
+		 * a job can wait on work finished elsewhere. */
+		struct dma_fence *in_fence = sync_file_get_fence(args->in_fence_fd);
+
+		if (!in_fence) {
+			ret = -EINVAL;   /* not a sync_file */
+			goto err_cleanup;
+		}
+		/* Takes the reference, also when it fails. */
+		ret = drm_sched_job_add_dependency(&job->base, in_fence);
 		if (ret)
 			goto err_cleanup;
 	}
 
-	ret = strela_binding_get(file_priv, &args->config, &job->config);
-	if (ret)
-		goto err_cleanup;
-	for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		ret = strela_strided_binding_get(file_priv, &args->inputs[i],
-						 &job->inputs[i]);
-		if (ret)
-			goto err_cleanup;
-		job->input_strides[i] = args->inputs[i].stride;
-
-		ret = strela_binding_get(file_priv, &args->outputs[i],
-					 &job->outputs[i]);
-		if (ret)
-			goto err_cleanup;
-	}
-
-	/* Resolved before arming, because after arming the scheduler owns the
+	/* Reserved before arming, because after arming the scheduler owns the
 	 * job and the only way out is to push it. */
-	out_syncobj = drm_syncobj_find(file_priv, args->out_syncobj);
-	if (!out_syncobj) {
-		ret = -ENOENT;
+	out_fence_fd = get_unused_fd_flags(O_CLOEXEC);
+	if (out_fence_fd < 0) {
+		ret = out_fence_fd;
 		goto err_cleanup;
 	}
 
 	drm_sched_job_arm(&job->base);
-	drm_syncobj_replace_fence(out_syncobj, &job->base.s_fence->finished);
-	drm_syncobj_put(out_syncobj);
+	finished = dma_fence_get(&job->base.s_fence->finished);
 
+	/* There is no making a sync_file before its fence exists, so this
+	 * allocation is the one failure after the point of no return. The job
+	 * then runs anyway, and is waited for before the error is returned:
+	 * an error always means that nothing of this submit is left running. */
+	sync_file = sync_file_create(finished);
 	drm_sched_entity_push_job(&job->base);
-	return 0;
+
+	if (sync_file) {
+		fd_install(out_fence_fd, sync_file->file);
+		args->out_fence_fd = out_fence_fd;
+		ret = 0;
+	} else {
+		dma_fence_wait(finished, false);   /* the timeout bounds it */
+		put_unused_fd(out_fence_fd);
+		ret = -ENOMEM;
+	}
+	dma_fence_put(finished);
+	goto out;
 
 err_cleanup:
 	drm_sched_job_cleanup(&job->base);
-	strela_job_put_bindings(job);
 err_fence_put:
 	dma_fence_put(job->hw_fence);
-err_free:
+err_put:
+	strela_job_put_bindings(job);
 	kfree(job);
+out:
+	kvfree(src_runs);
 	return ret;
 }
 

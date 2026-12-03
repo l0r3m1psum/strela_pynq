@@ -77,7 +77,7 @@ static const struct drm_ioctl_desc strela_ioctls[] = {
 DEFINE_DRM_ACCEL_FOPS(strela_fops);
 
 static const struct drm_driver strela_drm_driver = {
-	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM | DRIVER_SYNCOBJ,
+	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
 	.name = "strela",
 	.desc = "STRELA CGRA accelerator",
 	.major = 1,

@@ -16,7 +16,6 @@ struct strela_job;
 struct strela_device {
 	struct drm_device drm;
 	void __iomem *base;
-	u32 irq_status;
 
 	bool is_sim;
 
@@ -29,7 +28,7 @@ struct strela_device {
 	struct drm_gpu_scheduler sched;
 
 	spinlock_t lock;                /* protects active and the hw fences */
-	struct strela_job *active;      /* job that is currently executing */
+	struct strela_job *active;      /* job that is currently executing, in any of its runs */
 	u64 fence_context;
 	u64 fence_seqno;
 };

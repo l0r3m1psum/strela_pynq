@@ -5,6 +5,7 @@
 
 #include <linux/dma-fence.h>
 #include <linux/types.h>
+#include <linux/xarray.h>
 
 #include <drm/drm_gem.h>
 #include <drm/gpu_scheduler.h>
@@ -33,6 +34,14 @@ struct strela_binding {
 	u32 offset, count;
 };
 
+/* One exec run. The objects are borrowed: the job holds the references. */
+struct strela_run {
+	struct strela_binding inputs[STRELA_NUM_IO_COLS];
+	u32 input_strides[STRELA_NUM_IO_COLS];
+	struct strela_binding outputs[STRELA_NUM_IO_COLS];
+};
+
+/* A configuration load followed by run_count exec runs. */
 struct strela_job {
 	struct drm_sched_job base;
 	struct strela_device *sdev;
@@ -46,12 +55,22 @@ struct strela_job {
 	 * the last put frees it through dma_fence_free(). */
 	struct dma_fence *hw_fence;
 
-	struct strela_binding config;                      /* the bitstream */
-	struct strela_binding inputs[STRELA_NUM_IO_COLS];  /* DMA conf. */
-	u32 input_strides[STRELA_NUM_IO_COLS];
-	struct strela_binding outputs[STRELA_NUM_IO_COLS]; /* DMA conf. */
+	/* One reference per distinct buffer object the bindings name, keyed
+	 * by handle. */
+	struct xarray bos; /* set of buffers a job uses */
 
+	struct strela_binding config;   /* the bitstream */
+	struct strela_run *runs;        /* DMA confs. */
+	u32 run_count;
+
+	/* Protected by sdev->lock: the run on the device and its phase. */
+	u32 run; /* Counter for the amount of runs made so far. */
 	enum strela_job_phase phase;
+
+	/* The id of the run (taken from the run counter) the last timeout found on
+	 * the device, to tell a long job that makes progress from a hung one. Only
+	 * the timeout handler touches it. */
+	u32 run_at_timeout; /* it*/
 };
 
 static inline struct strela_job *to_strela_job(struct drm_sched_job *base)

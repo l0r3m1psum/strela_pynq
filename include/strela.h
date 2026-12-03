@@ -127,9 +127,8 @@ void          strela_buffer_flush(strela_dev *dev, strela_buffer buffer,
 void          strela_buffer_inval(strela_dev *dev, strela_buffer buffer,
                                   size_t offset, size_t count);
 
-/* The config function configures both the kernel and the I/O configuration.
- * In the future this functionality should be split to allow reuse of the same
- * kernel with different inputs.
+/* The config function configures the kernel once and the I/O configuration of
+ * each of the job's runs.
  */
 
 /* STRELA I/O configuration.
@@ -158,17 +157,25 @@ struct strela_job {
 	unsigned handle;   /* index of a slot in the device */
 };
 
+// TODO: the enums strela_job_state and strela_job_phase should infix their values with _STATE_ and _PHASE_ respectively
+
+/* OK means that it has completed without error.
+ * PENDING if the job is not done within timeout_ms (0: just look, -1: forever),
+ * FAILED if it failed or the wait did. */
 typedef enum { STRELA_JOB_PENDING, STRELA_JOB_OK, STRELA_JOB_FAILED } strela_job_state;
 
-// TODO(Diego): the signature all along should have been the one below...
-// strela_job strela_job_config(strela_dev *dev, strela_kernel kernel, const strela_conf *confs, size_t len);
-strela_job       strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf);
-void             strela_job_free(strela_dev *dev, strela_job job);
+/* The most confs one job takes; split larger work into several jobs. */
+enum { STRELA_JOB_CONFS_MAX = 16384 };
+
+/* Starts one job: the kernel is loaded once, then confs[0..len) run in order,
+ * so a whole dispatch is one submit and one wait. The confs are copied, and len
+ * may be 0. On failure, NO_MEM included when every job slot is taken, returns
+ * an invalid job and leaves nothing to free. */
+strela_job       strela_job_submit(strela_dev *dev, strela_kernel kernel,
+                                   const strela_conf *confs, size_t len);
+strela_job_state strela_job_wait(strela_dev *dev, strela_job job, int timeout_ms);
+void             strela_job_free(strela_dev *dev, strela_job job);   /* waits for it first */
 void             strela_job_free_all(strela_dev *dev);
-bool             strela_job_submit(strela_dev *dev, strela_job job);   /* again once done; false: queue full */
-strela_job_state strela_job_poll(strela_dev *dev, strela_job job);
-bool             strela_job_wait(strela_dev *dev, strela_job job, int timeout_ms);
-int              strela_job_fd(strela_dev *dev, strela_job job);       /* pollable */
 
 #ifdef STRELA_TESTING_BITSTREAMS
 /* Configured for four colums

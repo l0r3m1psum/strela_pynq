@@ -30,21 +30,17 @@ enum {
 
 enum strela_job_phase {
 	STRELA_JOB_FREE,        /* slot not in use */
-	STRELA_JOB_CONFIGURED,  /* submit is filled in, can be submitted */
-	STRELA_JOB_SUBMITTED,   /* in the driver, fence_fd is valid */
-	STRELA_JOB_DONE,        /* status is final, can be resubmitted */
+	STRELA_JOB_SUBMITTED,   /* in the driver */
+	STRELA_JOB_DONE,        /* status is final */
 };
 
 struct strela_job_slot {
 	enum strela_job_phase phase;
-	struct drm_strela_submit submit;
-	int fence_fd;
+	__u32 kernel_offset;    /* of its kernel in the kernels buffer, in words */
+	int fence_fd;           /* the job's fence, a sync_file */
 	/* Valid when DONE: 1, or the job's negative errno. Per job, so a
 	 * timeout does not touch the device's sticky error. */
 	int status;
-	/* Its kernel was freed, so it can no longer be submitted: the kernel's
-	 * slot may already hold another one. */
-	bool orphaned;
 };
 
 struct strela_dev {
@@ -311,7 +307,7 @@ strela_kernel_set(strela_dev *dev, strela_kernel kernel, const uint32_t data[STR
 // TODO(Diego): reorganize the code in such a way that this forward declarations
 // are not needed.
 struct strela_job_slot;
-static void strela_job_slot_finish(strela_dev *dev, struct strela_job_slot *slot);
+static void strela_job_slot_finish(struct strela_job_slot *slot);
 
 /* Never fails. Freeing an invalid handle, what a failed strela_kernel_alloc
  * returns, or a kernel that is not allocated (a double free) does nothing:
@@ -323,16 +319,13 @@ strela_kernel_free(strela_dev *dev, strela_kernel kernel) {
 		dev->kernel_allocated[kernel.handle] = false;
 
 		__u32 offset = kernel.handle * STRELA_KERNEL_SIZE;
-		/* A job only names its kernel by offset, so the slot cannot be reused
-		 * while one that names it is still in the driver, or could still be
-		 * submitted, for the first time or again. */
+		/* A job names its kernel only by offset, and the driver reads the
+		 * kernel when the job runs, so the slot cannot be reused while a job
+		 * that names it is still in the driver. */
 		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
 			struct strela_job_slot *slot = &dev->jobs[i];
-			if (slot->phase != STRELA_JOB_FREE
-			    && slot->submit.config.offset == offset) {
-				strela_job_slot_finish(dev, slot);   /* if submitted */
-				slot->orphaned = true;
-			}
+			if (slot->phase != STRELA_JOB_FREE && slot->kernel_offset == offset)
+				strela_job_slot_finish(slot);   /* if submitted */
 		}
 		pool_free(&dev->kernel_pool, dev->kernel_pool.buf + offset * sizeof(strela_word));
 	}
@@ -341,13 +334,8 @@ strela_kernel_free(strela_dev *dev, strela_kernel kernel) {
 void
 strela_kernel_free_all(strela_dev *dev) {
 	if (strela_dev_ok(dev)) {
-		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
-			struct strela_job_slot *slot = &dev->jobs[i];
-			if (slot->phase != STRELA_JOB_FREE) {
-				strela_job_slot_finish(dev, slot);   /* if submitted */
-				slot->orphaned = true;
-			}
-		}
+		for (size_t i = 0; i < COUNTOF(dev->jobs); i++)
+			strela_job_slot_finish(&dev->jobs[i]);   /* if submitted */
 		memset(dev->kernel_allocated, 0, sizeof dev->kernel_allocated);
 		pool_free_all(&dev->kernel_pool);
 	}
@@ -450,6 +438,9 @@ strela_buffer_get_data(strela_dev *dev, strela_buffer buffer, strela_word *ptr) 
 	}
 }
 
+// TODO(Diego): it would be nice to have a system to bind buffers to jobs so
+// that before freeing buffers we can wait for the job to finish.
+
 void
 strela_buffer_free(strela_dev *dev, strela_buffer buffer) {
 	if (strela_dev_ok(dev)) {
@@ -530,35 +521,16 @@ strela_buffer_inval(
 
 /* Job summodule **************************************************************/
 
-/* A wait only says the fence signalled, not whether the job failed. Returns 1
- * if it completed, 0 if it is still pending, or a negative errno: the job's
- * own (-ECANCELED after a timeout) or that of a failed ioctl. */
-/* NOTE(Diego): this API is so shit but it is the correct usage... */
+/* The status of a signalled sync_file: 1, or the job's negative errno
+ * (-ECANCELED after a timeout). A failed ioctl gives its negative errno. */
 static int
-ioctl_syncobj_status(int fd, __u32 handle)
-{
-	struct drm_syncobj_handle export = {
-		.handle = handle,
-		.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-	};
-	struct sync_fence_info fence_info = { 0 };
-	struct sync_file_info info = {
-		.num_fences = 1,
-		.sync_fence_info = (__u64)(uintptr_t)&fence_info,
-	};
-	int ret;
-
-	if (ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export) == -1)
+sync_file_status(int fence_fd) {
+	struct sync_file_info info = { 0 };
+	if (ioctl(fence_fd, SYNC_IOC_FILE_INFO, &info) == -1) {
+		perror("SYNC_IOC_FILE_INFO");
 		return -errno;
-
-	ret = ioctl(export.fd, SYNC_IOC_FILE_INFO, &info);
-	if (ret == -1)
-		ret = -errno;
-	else
-		ret = fence_info.status;
-	close(export.fd);
-
-	return ret;
+	}
+	return info.status;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -574,56 +546,32 @@ ioctl_syncobj_status(int fd, __u32 handle)
  * since if we don't wait the job may still be reading or writning to this
  * locations. */
 static void
-strela_job_slot_finish(strela_dev *dev, struct strela_job_slot *slot) {
+strela_job_slot_finish(struct strela_job_slot *slot) {
 	if (slot->phase != STRELA_JOB_SUBMITTED)
 		return;
 
-	if (slot->fence_fd != -1) {
-		struct pollfd pfd = { .fd = slot->fence_fd, .events = POLLIN };
-		/* ENOMEM should be impossible. */
-		while (poll(&pfd, 1, -1) == -1) {
-			perror("poll");
-			abort();      /* cannot know it is safe to release */
-		}
-	} else {
-		/* We need to be able to free also jobs that failed in the middle of
-		 * strela_job_submit. */
-		struct drm_syncobj_wait args = {
-			.handles = (__u64)(uintptr_t)&slot->submit.out_syncobj,
-			.count_handles = 1,
-			.timeout_nsec = INT64_MAX,
-		};
-		while (ioctl(dev->fd, DRM_IOCTL_SYNCOBJ_WAIT, &args) == -1) {
-			perror("DRM_IOCTL_SYNCOBJ_WAIT");
-			abort();
-		}
+	struct pollfd pfd = { .fd = slot->fence_fd, .events = POLLIN };
+	/* ENOMEM should be impossible. */
+	while (poll(&pfd, 1, -1) == -1) {
+		perror("poll");
+		abort();      /* cannot know it is safe to release */
 	}
-	/* A DONE job can still be polled: strela_kernel_free finishes jobs it
+	/* A DONE job can still be waited on: strela_kernel_free finishes jobs it
 	 * does not release. */
-	slot->status = ioctl_syncobj_status(dev->fd, slot->submit.out_syncobj);
+	slot->status = sync_file_status(slot->fence_fd);
 	slot->phase = STRELA_JOB_DONE;
 }
 
 static void
 strela_job_slot_release(strela_dev *dev, struct strela_job_slot *slot) {
 	assert(strela_dev_initialized(dev));
-	strela_job_slot_finish(dev, slot);
-	/* This is because the slot->fence_fd is initialized to 0 by
-	 * memset(dev->jobs, 0, sizeof dev->jobs) in strela_dev_init leaves FDs to 0.
-	 */
+	strela_job_slot_finish(slot);
+	/* A free slot's fence_fd is -1, but it is phase that says whether the
+	 * slot holds an fd. */
 	if (slot->phase != STRELA_JOB_FREE) {
-		if (slot->fence_fd != -1) {
-			if (close(slot->fence_fd) == -1) {
-				perror("close");
-				abort();
-			}
-		}
-		if (slot->submit.out_syncobj != 0) {
-			struct drm_syncobj_destroy args = { .handle = slot->submit.out_syncobj };
-			if (ioctl(dev->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &args) == -1) {
-				perror("DRM_IOCTL_SYNCOBJ_DESTROY");
-				abort();
-			}
+		if (close(slot->fence_fd) == -1) {
+			perror("close");
+			abort();
 		}
 		memset(slot, 0, sizeof *slot);
 		slot->fence_fd = -1;
@@ -646,12 +594,15 @@ strela_job_free_all(strela_dev *dev) {
 	}
 }
 
+static_assert(STRELA_JOB_CONFS_MAX == DRM_STRELA_MAX_RUNS, "the driver's limit");
+
 strela_job
-strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf) {
+strela_job_submit(strela_dev *dev, strela_kernel kernel, const strela_conf *confs, size_t len) {
 	strela_job res = {0};
 
 	if (strela_dev_ok(dev)) {
-		if (!strela_kernel_is_allocated(dev, kernel)) {
+		if (!strela_kernel_is_allocated(dev, kernel)
+			|| len > STRELA_JOB_CONFS_MAX || (len && !confs)) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		}
 	}
@@ -674,48 +625,62 @@ strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf) {
 		}
 	}
 
-	struct drm_syncobj_create syncobj_create = { 0 };
-	if (strela_dev_ok(dev)) {
-		if (ioctl(dev->fd, DRM_IOCTL_SYNCOBJ_CREATE, &syncobj_create) == -1) {
-			perror("DRM_IOCTL_SYNCOBJ_CREATE");
-			dev->res.errnum = errno;
+	struct drm_strela_run *runs = NULL;
+	if (strela_dev_ok(dev) && len) {
+		runs = malloc(len * sizeof *runs);
+		if (!runs) {
+			dev->res.errnum = -STRELA_ERR_NO_MEM;
 		}
 	}
 
+	__u32 kernel_offset = kernel.handle * STRELA_KERNEL_SIZE;
 	if (strela_dev_ok(dev)) {
 		__u32 tensors = dev->tensors_bo_handle;
 
-		job->phase = STRELA_JOB_CONFIGURED;
-		job->fence_fd = -1;
-		job->orphaned = false;
-		job->submit = (struct drm_strela_submit) {
+		for (size_t k = 0; k < len; k++) {
+			const strela_conf *conf = &confs[k];
+			runs[k] = (struct drm_strela_run) {
+				.inputs = {
+					{ tensors, conf->inp0_offset, conf->inp0_count, conf->inp0_stride },
+					{ tensors, conf->inp1_offset, conf->inp1_count, conf->inp1_stride },
+					{ tensors, conf->inp2_offset, conf->inp2_count, conf->inp2_stride },
+					{ tensors, conf->inp3_offset, conf->inp3_count, conf->inp3_stride },
+				},
+				.outputs = {
+					{ tensors, conf->out0_offset, conf->out0_count },
+					{ tensors, conf->out1_offset, conf->out1_count },
+					{ tensors, conf->out2_offset, conf->out2_count },
+					{ tensors, conf->out3_offset, conf->out3_count },
+				},
+			};
+		}
+
+		struct drm_strela_submit submit = {
 			.config = {
 				.handle = dev->kernels_bo_handle,
-				.offset = kernel.handle * STRELA_KERNEL_SIZE,
+				.offset = kernel_offset,
 				.count = STRELA_KERNEL_SIZE,
 			},
-			.inputs = {
-				{ tensors, conf->inp0_offset, conf->inp0_count, conf->inp0_stride },
-				{ tensors, conf->inp1_offset, conf->inp1_count, conf->inp1_stride },
-				{ tensors, conf->inp2_offset, conf->inp2_count, conf->inp2_stride },
-				{ tensors, conf->inp3_offset, conf->inp3_count, conf->inp3_stride },
-			},
-			.outputs = {
-				{ tensors, conf->out0_offset, conf->out0_count },
-				{ tensors, conf->out1_offset, conf->out1_count },
-				{ tensors, conf->out2_offset, conf->out2_count },
-				{ tensors, conf->out3_offset, conf->out3_count },
-			},
-			.out_syncobj = syncobj_create.handle,
+			.run_count = (__u32) len,
+			.runs = (__u64)(uintptr_t) runs,
+			.in_fence_fd = -1,
 		};
 
-		res.valid = true;
-		res.handle = (unsigned) i;
-	} else {
-		if (job) {
-			strela_job_slot_release(dev, job);
+		if (ioctl(dev->fd, DRM_IOCTL_STRELA_SUBMIT, &submit) == -1) {
+			perror("DRM_IOCTL_STRELA_SUBMIT");
+			dev->res.errnum = errno;
+		} else {
+			*job = (struct strela_job_slot) {
+				.phase = STRELA_JOB_SUBMITTED,
+				.kernel_offset = kernel_offset,
+				.fence_fd = submit.out_fence_fd,
+			};
+			res.valid = true;
+			res.handle = (unsigned) i;
 		}
 	}
+
+	free(runs); /* the driver has its own copy */
 
 	return res;
 }
@@ -754,63 +719,10 @@ strela_job_free(strela_dev *dev, strela_job job) {
 	}
 }
 
-/* A job can be submitted again once it is done, which runs the same work again.
- * A job names its kernel only by its slot, so one whose kernel was freed is
- * refused: it would load whatever the slot holds by then. */
-bool
-strela_job_submit(strela_dev *dev, strela_job job) {
-	struct strela_job_slot *slot = strela_job_slot_get(
-		dev, job, phase_singleton(STRELA_JOB_CONFIGURED) | phase_singleton(STRELA_JOB_DONE)
-	);
-
-	if (strela_dev_ok(dev)) {
-		if (slot->orphaned) {
-			dev->res.errnum = -STRELA_ERR_BAD_ARG;   /* its kernel was freed */
-		}
-	}
-
-	if (strela_dev_ok(dev)) {
-		if (ioctl(dev->fd, DRM_IOCTL_STRELA_SUBMIT, &slot->submit) == -1) {
-			perror("DRM_IOCTL_STRELA_SUBMIT");
-			dev->res.errnum = errno;
-		}
-	}
-
-	if (strela_dev_ok(dev)) {
-		/* The previous run's fence. */
-		if (slot->phase == STRELA_JOB_DONE && slot->fence_fd != -1) {
-			if (close(slot->fence_fd) == -1) {
-				perror("close");
-				abort();
-			}
-			slot->fence_fd = -1;
-		}
-
-		/* The job is in the driver from here on, whatever the export does. */
-		slot->phase = STRELA_JOB_SUBMITTED;
-
-		struct drm_syncobj_handle export = {
-			.handle = slot->submit.out_syncobj,
-			.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-			.fd = -1,
-		};
-		if (ioctl(dev->fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export) == -1) {
-			perror("DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD");
-			dev->res.errnum = errno;
-		} else {
-			slot->fence_fd = export.fd;
-		}
-	}
-
-	// NOTE(Diego): Does this really make sense?
-	return strela_dev_ok(dev);
-}
-
 /* Waits up to timeout_ms (0: just look, -1: forever). */
 static void
 strela_job_update(strela_dev *dev, struct strela_job_slot *slot, int timeout_ms) {
-	assert(slot->phase > STRELA_JOB_CONFIGURED);
-	/* The job is either submitted or done. */
+	assert(slot->phase != STRELA_JOB_FREE);
 	if (slot->phase != STRELA_JOB_DONE) {
 		struct pollfd pfd = { .fd = slot->fence_fd, .events = POLLIN };
 		int ready = poll(&pfd, 1, timeout_ms);
@@ -837,26 +749,6 @@ strela_job_update(strela_dev *dev, struct strela_job_slot *slot, int timeout_ms)
 }
 
 strela_job_state
-strela_job_poll(strela_dev *dev, strela_job job) {
-	struct strela_job_slot *slot = strela_job_slot_get(
-		dev, job,
-		phase_singleton(STRELA_JOB_SUBMITTED) | phase_singleton(STRELA_JOB_DONE)
-	);
-
-	strela_job_state state = STRELA_JOB_FAILED;
-	if (strela_dev_ok(dev)) {
-		strela_job_update(dev, slot, 0);
-		if (slot->phase != STRELA_JOB_DONE)
-			state = STRELA_JOB_PENDING;
-		else {
-			state = slot->status > 0 ? STRELA_JOB_OK : STRELA_JOB_FAILED;
-		}
-	}
-
-	return state;
-}
-
-bool
 strela_job_wait(strela_dev *dev, strela_job job, int timeout_ms) {
 	struct strela_job_slot *slot = strela_job_slot_get(
 		dev, job,
@@ -867,16 +759,15 @@ strela_job_wait(strela_dev *dev, strela_job job, int timeout_ms) {
 		strela_job_update(dev, slot, timeout_ms);
 	}
 
-	return strela_dev_ok(dev) && slot->phase == STRELA_JOB_DONE;
-}
+	strela_job_state state = STRELA_JOB_FAILED;
+	if (strela_dev_ok(dev)) {
+		if (slot->phase != STRELA_JOB_DONE)
+			state = STRELA_JOB_PENDING;
+		else
+			state = slot->status > 0 ? STRELA_JOB_OK : STRELA_JOB_FAILED;
+	}
 
-int
-strela_job_fd(strela_dev *dev, strela_job job) {
-	struct strela_job_slot *slot = strela_job_slot_get(
-		dev, job,
-		phase_singleton(STRELA_JOB_SUBMITTED) | phase_singleton(STRELA_JOB_DONE)
-	);
-	return strela_dev_ok(dev) ? slot->fence_fd : -1;
+	return state;
 }
 
 /* Device submodule ***********************************************************/
@@ -1023,6 +914,9 @@ strela_dev_init(unsigned which_strela) {
 			);
 			/* This should not be needed but we do it just in case... */
 			memset(dev->jobs, 0, sizeof dev->jobs);
+			for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
+				dev->jobs[i].fence_fd = -1;
+			}
 		} else {
 			assert(!dev->initialized);
 			strela_dev_deinit_internal(

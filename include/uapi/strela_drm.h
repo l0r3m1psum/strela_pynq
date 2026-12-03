@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /* UAPI for the STRELA accel driver (driver/strela_drv.c).
  *
- * Shared by the driver and userspace. The version reported by
- * DRM_IOCTL_VERSION is the handshake: bump drm_driver.major when this file
- * changes incompatibly, .minor when it only grows.
+ * Shared by the driver and userspace.
  *
  * TODO: move to include/uapi/drm/strela_drm.h if the driver ever goes in-tree.
  */
@@ -64,34 +62,40 @@ struct drm_strela_strided_binding {
 	__u32 stride; /* In STRELA words. */
 };
 
-/* Wait for in_syncobj before running the job. Without this flag the field is
- * ignored, which is what keeps older userspace working: the kernel zero-fills
- * the tail of a short struct. */
-#define DRM_STRELA_SUBMIT_WAIT_SYNCOBJ (1u << 0)
+/* One exec run: the DMA configuration of the four input and output columns. */
+struct drm_strela_run {
+	struct drm_strela_strided_binding inputs[STRELA_NUM_IO_COLS];
+	struct drm_strela_binding outputs[STRELA_NUM_IO_COLS];
+};
 
-/* Submit one config+exec job.
+/* Bounds what one submit makes the kernel allocate. */
+#define DRM_STRELA_MAX_RUNS 16384
+
+/* Submit one job: load config once, then execute every run.
  *
- * Completion is reported through sync objects (DRM_IOCTL_SYNCOBJ_CREATE), not
- * through a returned file descriptor: the job's fence is stored in out_syncobj,
- * and userspace waits with DRM_IOCTL_SYNCOBJ_WAIT.
+ * Each run reprograms only the I/O columns, so a dispatch with many workgroups
+ * costs one submit, one configuration load and one fence.
  *
- * Note that a wait only reports "signalled": it does not say whether the job
- * failed. To see that, export the sync object with DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD
- * and DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, then read the status with
- * SYNC_IOC_FILE_INFO.
+ * The job times out when no run finishes within the driver's timeout, so a
+ * long batch of short runs is fine. A run that fails cancels the rest of the
+ * job.
  *
- * Sync object handles are per open file. To hand a fence to another device,
- * export it with DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD and import it there with
- * DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE.
+ * Fences are sync_file fds. The job's fence signals after the last run and is
+ * returned as a new fd (close-on-exec) in out_fence_fd: poll(2) it, then read
+ * the job's status, 1 or a negative errno, with SYNC_IOC_FILE_INFO. Closing it
+ * is all the cleanup there is. An fd works on any device, so a job can wait on
+ * another job anywhere by passing that job's fence as in_fence_fd; the
+ * submitter keeps its own fd.
+ *
+ * A submit succeeds or fails as a whole: on error no job of it is running and
+ * out_fence_fd is -1.
  */
 struct drm_strela_submit {
 	struct drm_strela_binding config;
-	struct drm_strela_strided_binding inputs[STRELA_NUM_IO_COLS];
-	struct drm_strela_binding outputs[STRELA_NUM_IO_COLS];
-	__u32 out_syncobj;      /* receives the completion fence */
-	__u32 flags;            /* DRM_STRELA_SUBMIT_* */
-	__u32 in_syncobj;       /* with DRM_STRELA_SUBMIT_WAIT_SYNCOBJ */
-	__u32 pad;              /* must be 0 */
+	__u32 run_count;        /* at most DRM_STRELA_MAX_RUNS */
+	__u64 runs;             /* user pointer to run_count drm_strela_run */
+	__s32 in_fence_fd;      /* run once this fence signals, or -1 */
+	__s32 out_fence_fd;     /* out: the completion fence */
 };
 
 #define DRM_STRELA_GEM_NEW  0x00

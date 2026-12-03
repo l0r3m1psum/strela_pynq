@@ -46,6 +46,7 @@ void strela_hw_start(struct strela_device *sdev,
 		return;
 	}
 
+	// All writel_relaxed are "flushed" here
 	switch (phase) {
 	case STRELA_JOB_PHASE_CONFIG:
 		writel(STRELA_CMD_CLEAR_CONFIG, sdev->base + STRELA_REG_CTRL);
@@ -59,6 +60,11 @@ void strela_hw_start(struct strela_device *sdev,
 	}
 }
 
+/* The whole phase change happens here, in the hard interrupt: everything
+ * strela_job_phase_done() does (a spinlock taken with interrupts off, a few
+ * register writes, dma_fence_signal_locked()) is allowed in this context. A
+ * threaded handler would put a thread wakeup between one exec and the next,
+ * with the device idle all along. */
 static irqreturn_t strela_irq_handler(int irq, void *data)
 {
 	struct strela_device *sdev = data;
@@ -66,28 +72,10 @@ static irqreturn_t strela_irq_handler(int irq, void *data)
 
 	if (status & STRELA_CMD_PENDING_INT_CONFIG) {
 		writel(STRELA_CMD_CLEAR_INT_CONFIG, sdev->base + STRELA_REG_CTRL);
-		sdev->irq_status = status;
-		return IRQ_WAKE_THREAD;
-	} else if (status & STRELA_CMD_PENDING_INT_EXEC) {
-		writel(STRELA_CMD_CLEAR_INT_EXEC, sdev->base + STRELA_REG_CTRL);
-		sdev->irq_status = status;
-		return IRQ_WAKE_THREAD;
-	}
-
-	return IRQ_NONE;
-}
-
-static irqreturn_t strela_irq_thread_fn(int irq, void *data)
-{
-	struct strela_device *sdev = data;
-	u32 status = sdev->irq_status;
-
-	sdev->irq_status = 0;
-
-	if (status & STRELA_CMD_PENDING_INT_CONFIG) {
 		strela_job_phase_done(sdev, STRELA_JOB_PHASE_CONFIG);
 		return IRQ_HANDLED;
 	} else if (status & STRELA_CMD_PENDING_INT_EXEC) {
+		writel(STRELA_CMD_CLEAR_INT_EXEC, sdev->base + STRELA_REG_CTRL);
 		strela_job_phase_done(sdev, STRELA_JOB_PHASE_EXEC);
 		return IRQ_HANDLED;
 	}
@@ -115,6 +103,11 @@ static u32 strela_input_size(u32 count, u32 stride)
 		| max(stride, 1u) * count * STRELA_WORD_SIZE;
 }
 
+/* The I/O and config registers are written relaxed. On this Cortex-A9 with its
+ * PL310, every writel() is a full barrier, outer cache sync included, and a run
+ * writes 17 registers. Nothing is lost: writes to one device stay in program
+ * order, and the writel() of the command in strela_hw_start() orders them, and
+ * every CPU write to memory, before the device starts. */
 static void strela_hw_write_binding(struct strela_device *sdev,
 				    const struct strela_binding *b,
 				    struct strela_binding_regs regs, u32 size)
@@ -123,8 +116,8 @@ static void strela_hw_write_binding(struct strela_device *sdev,
 
 	drm_WARN_ON(&sdev->drm, upper_32_bits(addr));
 
-	writel(addr, sdev->base + regs.addr);
-	writel(size, sdev->base + regs.size);
+	writel_relaxed(addr, sdev->base + regs.addr);
+	writel_relaxed(size, sdev->base + regs.size);
 }
 
 static const struct strela_binding_regs conf_regs = {
@@ -216,7 +209,8 @@ static bool strela_sim_bypass_column(struct strela_device *sdev,
 	return fed;
 }
 
-/* The simulated device, running one whole job: configure, then execute.
+/* The simulated device, running one whole job: configure, then execute each
+ * run.
  *
  * Safe to keep using `job` after the unlock: nothing frees a job that is still
  * on the device without calling strela_hw_stop() first, and that waits for
@@ -227,40 +221,63 @@ static void strela_sim_work(struct work_struct *work)
 		container_of(work, struct strela_device, sim_work);
 	struct strela_job *job;
 	unsigned long flags;
-	bool fed = true;
-	u64 slice_us;
-	int i;
+	u32 r, run_count;
 
 	spin_lock_irqsave(&sdev->lock, flags);
 	job = sdev->active;
 	spin_unlock_irqrestore(&sdev->lock, flags);
 	if (!job)
 		return;
+	run_count = job->run_count;
 
 	if (!strela_sim_wait(sdev, strela_sim_phase_us(STRELA_JOB_PHASE_CONFIG)))
 		return;
 	strela_job_phase_done(sdev, STRELA_JOB_PHASE_CONFIG);
 
-	slice_us = strela_sim_phase_us(STRELA_JOB_PHASE_EXEC) / STRELA_NUM_IO_COLS;
-	for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		/* On real hardware columns do DMA in parallel bu this is good enough. */
-		if (!strela_sim_wait(sdev, slice_us))
+	/* strela_hw_start() does nothing for an exec phase here, so this loop
+	 * is what moves the job from one run to the next. The job may be gone
+	 * once the last run is reported done, hence the local run_count. */
+	for (r = 0; r < run_count; r++) {
+		const struct strela_run *run = &job->runs[r];
+		bool fed = true;
+		u64 slice_us;
+		int i;
+
+		slice_us = strela_sim_phase_us(STRELA_JOB_PHASE_EXEC) / STRELA_NUM_IO_COLS;
+		for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
+			/* On real hardware columns do DMA in parallel but this is good enough. */
+			if (!strela_sim_wait(sdev, slice_us))
+				return;
+			fed &= strela_sim_bypass_column(sdev, &run->inputs[i],
+							run->input_strides[i],
+							&run->outputs[i]);
+		}
+
+		/* An output still waiting for input never raises exec-done; the
+		 * job is left for the timeout, as on the CGRA. */
+		if (!fed)
 			return;
-		fed &= strela_sim_bypass_column(sdev, &job->inputs[i],
-							job->input_strides[i],
-							&job->outputs[i]);
+
+		strela_job_phase_done(sdev, STRELA_JOB_PHASE_EXEC);
 	}
-
-	/* An output still waiting for input never raises exec-done; the job
-	 * is left for the timeout, as on the CGRA. */
-	if (!fed)
-		return;
-
-	strela_job_phase_done(sdev, STRELA_JOB_PHASE_EXEC);
 }
 
-void strela_hw_program(struct strela_device *sdev,
-			      struct strela_job *job)
+void strela_hw_program_config(struct strela_device *sdev,
+			      const struct strela_binding *config)
+{
+	lockdep_assert_held(&sdev->lock);
+
+	if (sdev->is_sim)
+		return;
+
+	strela_hw_write_binding(sdev, config, conf_regs,
+				config->count * STRELA_WORD_SIZE);
+}
+
+/* The configuration survives this, so a job reloads it only once (DESIGN.md
+ * H9). */
+void strela_hw_program_run(struct strela_device *sdev,
+			   const struct strela_run *run)
 {
 	int i;
 
@@ -269,18 +286,15 @@ void strela_hw_program(struct strela_device *sdev,
 	if (sdev->is_sim)
 		return;
 
-	strela_hw_write_binding(sdev, &job->config, conf_regs,
-				job->config.count * STRELA_WORD_SIZE);
-
 	for (i = 0; i < STRELA_NUM_IO_COLS; i++) {
-		strela_hw_write_binding(sdev, &job->inputs[i], inp_regs[i],
-					strela_input_size(job->inputs[i].count,
-							  job->input_strides[i]));
-		strela_hw_write_binding(sdev, &job->outputs[i], out_regs[i],
-					job->outputs[i].count * STRELA_WORD_SIZE);
+		strela_hw_write_binding(sdev, &run->inputs[i], inp_regs[i],
+					strela_input_size(run->inputs[i].count,
+							  run->input_strides[i]));
+		strela_hw_write_binding(sdev, &run->outputs[i], out_regs[i],
+					run->outputs[i].count * STRELA_WORD_SIZE);
 	}
 
-	writel(STRELA_OUT_ARB_HOLD_ENABLE, sdev->base + STRELA_REG_OUT_ARB_HOLD);
+	writel_relaxed(STRELA_OUT_ARB_HOLD_ENABLE, sdev->base + STRELA_REG_OUT_ARB_HOLD);
 }
 
 void strela_hw_stop(struct strela_device *sdev)
@@ -331,11 +345,8 @@ int strela_hw_setup(struct strela_device *sdev,
 	if (irq < 0)
 		return irq;
 
-	ret = devm_request_threaded_irq(&pdev->dev, irq,
-					strela_irq_handler,
-					strela_irq_thread_fn,
-					IRQF_ONESHOT | IRQF_SHARED,
-					dev_name(&pdev->dev), sdev);
+	ret = devm_request_irq(&pdev->dev, irq, strela_irq_handler, IRQF_SHARED,
+			       dev_name(&pdev->dev), sdev);
 	if (ret)
 		return ret;
 
