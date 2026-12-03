@@ -1111,8 +1111,7 @@ static void test_lib_all_devices_at_once(int fd)
 /* TODO: this should be pubblically exposed by strela.h or strela_drm.h */
 enum { LIB_SYNC_WORDS = 64 / sizeof(strela_word) };
 
-/* Runs one job to completion. A job is submitted once, so running the same
- * configuration again takes a new one. */
+/* Runs one new job to completion and frees it. */
 static strela_job_state lib_run(strela_dev *dev, strela_kernel kernel,
 				strela_conf *conf)
 {
@@ -1565,17 +1564,16 @@ test_lib_job_submit_and_wait(int fd) {
 	for (int i = 0; i < 10; i++) {
 		strela_job job = strela_job_config(dev, kernel, &conf);
 		CHECK(job.valid, "job not valid");
-		/* A job is submitted once: not again while it runs, nor after. */
-		strela_job_submit(dev, job);
-		CHECK(strela_dev_ok(dev), "could not submit job");
-		strela_job_submit(dev, job);
-		CHECK(!strela_dev_ok(dev), "a running job was submitted again");
-		strela_dev_reset_err(dev);
-		CHECK(strela_job_wait(dev, job, 2000), "job did not finish");
-		strela_job_submit(dev, job);
-		CHECK(!strela_dev_ok(dev), "a finished job was submitted again");
-		strela_dev_reset_err(dev);
-		CHECK(strela_job_poll(dev, job) == STRELA_JOB_OK, "job failed");
+		/* A job can run again once it is done, but not while it runs. */
+		for (int run = 0; run < 3; run++) {
+			strela_job_submit(dev, job);
+			CHECK(strela_dev_ok(dev), "could not submit job (run %d)", run);
+			strela_job_submit(dev, job);
+			CHECK(!strela_dev_ok(dev), "a running job was submitted again");
+			strela_dev_reset_err(dev);
+			CHECK(strela_job_wait(dev, job, 2000), "job did not finish (run %d)", run);
+			CHECK(strela_job_poll(dev, job) == STRELA_JOB_OK, "job failed (run %d)", run);
+		}
 		strela_job_free(dev, job);
 	}
 
@@ -1595,8 +1593,8 @@ test_lib_job_submit_and_wait(int fd) {
 }
 
 /* Freeing a kernel never fails, whatever jobs still name it. One in the driver
- * is waited for; one only configured is orphaned and refuses to be submitted,
- * since by then the kernel's slot may hold another kernel. */
+ * is waited for, and every one is orphaned: it refuses to be submitted, first
+ * time or again, since by then the kernel's slot may hold another kernel. */
 static void
 test_lib_kernel_free_with_jobs(int fd) {
 	strela_dev *dev = strela_dev_init(strela_minor(fd));
@@ -1627,13 +1625,30 @@ test_lib_kernel_free_with_jobs(int fd) {
 	      "a job on the reused kernel did not complete");
 
 	/* Submitted: the free returns once the job is out of the driver, and the
-	 * job keeps its result. */
+	 * job keeps its result but does not run again. */
 	job = strela_job_config(dev, reused, &conf);
 	strela_job_submit(dev, job);
 	strela_kernel_free(dev, reused);
 	CHECK(strela_dev_ok(dev), "freeing a kernel that a submitted job names failed");
 	CHECK(strela_job_poll(dev, job) == STRELA_JOB_OK,
 	      "the job was not finished, or lost its result, when its kernel was freed");
+	strela_job_submit(dev, job);
+	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
+	      "a job whose kernel was freed while it ran was submitted again");
+	strela_dev_reset_err(dev);
+	strela_job_free(dev, job);
+
+	/* Done: does not run again once its kernel is freed. */
+	kernel = strela_kernel_alloc(dev);
+	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
+	job = strela_job_config(dev, kernel, &conf);
+	strela_job_submit(dev, job);
+	CHECK(strela_job_wait(dev, job, 2000), "the job did not finish");
+	strela_kernel_free(dev, kernel);
+	strela_job_submit(dev, job);
+	CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_BAD_ARG,
+	      "a finished job whose kernel was freed was submitted again");
+	strela_dev_reset_err(dev);
 	strela_job_free(dev, job);
 
 	/* Freeing every kernel orphans too. */

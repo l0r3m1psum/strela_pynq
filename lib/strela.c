@@ -32,7 +32,7 @@ enum strela_job_phase {
 	STRELA_JOB_FREE,        /* slot not in use */
 	STRELA_JOB_CONFIGURED,  /* submit is filled in, can be submitted */
 	STRELA_JOB_SUBMITTED,   /* in the driver, fence_fd is valid */
-	STRELA_JOB_DONE,        /* status is final, can only be polled, waited or freed */
+	STRELA_JOB_DONE,        /* status is final, can be resubmitted */
 };
 
 struct strela_job_slot {
@@ -42,8 +42,8 @@ struct strela_job_slot {
 	/* Valid when DONE: 1, or the job's negative errno. Per job, so a
 	 * timeout does not touch the device's sticky error. */
 	int status;
-	/* Its kernel was freed while it was configured, so it can only be freed:
-	 * the kernel's slot may already hold another one. */
+	/* Its kernel was freed, so it can no longer be submitted: the kernel's
+	 * slot may already hold another one. */
 	bool orphaned;
 };
 
@@ -325,14 +325,13 @@ strela_kernel_free(strela_dev *dev, strela_kernel kernel) {
 		__u32 offset = kernel.handle * STRELA_KERNEL_SIZE;
 		/* A job only names its kernel by offset, so the slot cannot be reused
 		 * while one that names it is still in the driver, or could still be
-		 * submitted. */
+		 * submitted, for the first time or again. */
 		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
 			struct strela_job_slot *slot = &dev->jobs[i];
-			if (slot->submit.config.offset == offset) {
-				if (slot->phase == STRELA_JOB_SUBMITTED)
-					strela_job_slot_finish(dev, slot);
-				else if (slot->phase == STRELA_JOB_CONFIGURED)
-					slot->orphaned = true;
+			if (slot->phase != STRELA_JOB_FREE
+			    && slot->submit.config.offset == offset) {
+				strela_job_slot_finish(dev, slot);   /* if submitted */
+				slot->orphaned = true;
 			}
 		}
 		pool_free(&dev->kernel_pool, dev->kernel_pool.buf + offset * sizeof(strela_word));
@@ -344,10 +343,10 @@ strela_kernel_free_all(strela_dev *dev) {
 	if (strela_dev_ok(dev)) {
 		for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {
 			struct strela_job_slot *slot = &dev->jobs[i];
-			if (slot->phase == STRELA_JOB_SUBMITTED)
-				strela_job_slot_finish(dev, slot);
-			else if (slot->phase == STRELA_JOB_CONFIGURED)
+			if (slot->phase != STRELA_JOB_FREE) {
+				strela_job_slot_finish(dev, slot);   /* if submitted */
 				slot->orphaned = true;
+			}
 		}
 		memset(dev->kernel_allocated, 0, sizeof dev->kernel_allocated);
 		pool_free_all(&dev->kernel_pool);
@@ -688,6 +687,7 @@ strela_job_config(strela_dev *dev, strela_kernel kernel, strela_conf *conf) {
 
 		job->phase = STRELA_JOB_CONFIGURED;
 		job->fence_fd = -1;
+		job->orphaned = false;
 		job->submit = (struct drm_strela_submit) {
 			.config = {
 				.handle = dev->kernels_bo_handle,
@@ -754,13 +754,13 @@ strela_job_free(strela_dev *dev, strela_job job) {
 	}
 }
 
-/* A job is submitted once, like a Metal command buffer: running the same work
- * again takes a new job. A job names its kernel only by its slot, so one that
- * could be resubmitted would load whatever the slot holds by then. */
+/* A job can be submitted again once it is done, which runs the same work again.
+ * A job names its kernel only by its slot, so one whose kernel was freed is
+ * refused: it would load whatever the slot holds by then. */
 bool
 strela_job_submit(strela_dev *dev, strela_job job) {
 	struct strela_job_slot *slot = strela_job_slot_get(
-		dev, job, phase_singleton(STRELA_JOB_CONFIGURED)
+		dev, job, phase_singleton(STRELA_JOB_CONFIGURED) | phase_singleton(STRELA_JOB_DONE)
 	);
 
 	if (strela_dev_ok(dev)) {
@@ -777,6 +777,15 @@ strela_job_submit(strela_dev *dev, strela_job job) {
 	}
 
 	if (strela_dev_ok(dev)) {
+		/* The previous run's fence. */
+		if (slot->phase == STRELA_JOB_DONE && slot->fence_fd != -1) {
+			if (close(slot->fence_fd) == -1) {
+				perror("close");
+				abort();
+			}
+			slot->fence_fd = -1;
+		}
+
 		/* The job is in the driver from here on, whatever the export does. */
 		slot->phase = STRELA_JOB_SUBMITTED;
 
