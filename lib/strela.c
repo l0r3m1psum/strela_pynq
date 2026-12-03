@@ -845,8 +845,7 @@ strela_job_poll(strela_dev *dev, strela_job job) {
 
 	strela_job_state state = STRELA_JOB_FAILED;
 	if (strela_dev_ok(dev)) {
-		unsigned empty_set = 0;
-		strela_job_update(dev, slot, empty_set);
+		strela_job_update(dev, slot, 0);
 		if (slot->phase != STRELA_JOB_DONE)
 			state = STRELA_JOB_PENDING;
 		else {
