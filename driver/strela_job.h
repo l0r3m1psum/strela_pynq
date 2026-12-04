@@ -67,6 +67,14 @@ struct strela_job {
 	u32 run; /* Counter for the amount of runs made so far. */
 	enum strela_job_phase phase;
 
+	/* For the strela_job_done tracepoint (strela_trace.h), also under
+	 * sdev->lock. Kept only when the tracepoint was on as the job started,
+	 * so an event never carries part of a job, and the counters cost no
+	 * register reads otherwise. */
+	bool traced;
+	u64 started_ns;
+	u64 exec_cycles, stall_cycles;
+
 	/* The id of the run (taken from the run counter) the last timeout found on
 	 * the device, to tell a long job that makes progress from a hung one. Only
 	 * the timeout handler touches it. */

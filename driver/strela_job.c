@@ -7,6 +7,7 @@
 
 #include <linux/dma-fence.h>
 #include <linux/file.h>
+#include <linux/ktime.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/sync_file.h>
@@ -25,6 +26,9 @@
 #include "strela_drv.h"
 #include "strela_job.h"
 #include "strela_registers.h"
+
+#define CREATE_TRACE_POINTS
+#include "strela_trace.h"
 
 /* The size register packs stride and total byte count into 16 bits each
  * (STRELA_MKINPSIZE), so no column can move 64 KiB or more in one job.
@@ -69,6 +73,9 @@ void strela_job_phase_done(struct strela_device *sdev,
 		strela_hw_start(sdev, STRELA_JOB_PHASE_EXEC);
 		break;
 	case STRELA_JOB_PHASE_EXEC:
+		if (job->traced)
+			strela_hw_add_exec_counters(sdev, job);
+
 		/* The configuration is still loaded: only the columns change
 		 * from one run to the next. */
 		if (job->run + 1 < job->run_count) {
@@ -87,6 +94,10 @@ void strela_job_phase_done(struct strela_device *sdev,
 		 * Signalled with the lock still held (it is the fence's lock
 		 * too), so whoever takes it next cannot find this job half
 		 * finished. */
+		if (job->traced) {
+			u64 elapsed = ktime_get_ns() - job->started_ns;
+			trace_strela_job_done(job, elapsed);
+		}
 		dma_fence_signal_locked(job->hw_fence);
 		sdev->active = NULL;
 		break;
@@ -131,6 +142,12 @@ static struct dma_fence *strela_run_job(struct drm_sched_job *base)
 
 	job->phase = STRELA_JOB_PHASE_CONFIG;
 	job->run = 0;
+	job->traced = trace_strela_job_done_enabled();
+	if (job->traced) {
+		job->started_ns = ktime_get_ns();
+		job->exec_cycles = 0;
+		job->stall_cycles = 0;
+	}
 	sdev->active = job;
 
 	/* TODO: pre-sync (flush) the ranges this job reads, so the compiler's

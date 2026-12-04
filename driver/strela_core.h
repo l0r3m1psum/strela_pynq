@@ -15,6 +15,7 @@ void strela_hw_program_config(struct strela_device *sdev, const struct strela_bi
 void strela_hw_program_run(struct strela_device *sdev, const struct strela_run *run);
 void strela_hw_start(struct strela_device *sdev, enum strela_job_phase phase);
 void strela_hw_stop(struct strela_device *sdev);
+void strela_hw_add_exec_counters(struct strela_device *sdev, struct strela_job *job);
 int strela_hw_setup(struct strela_device *sdev, struct platform_device *pdev);
 
 #endif /* STRELA_CORE_H */

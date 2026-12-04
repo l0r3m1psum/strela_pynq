@@ -297,6 +297,21 @@ void strela_hw_program_run(struct strela_device *sdev,
 	writel_relaxed(STRELA_OUT_ARB_HOLD_ENABLE, sdev->base + STRELA_REG_OUT_ARB_HOLD);
 }
 
+/* Add the counts of the run that just finished to its job. The next start
+ * restarts the counters, so this has to come before it. A simulated device
+ * has no counters and adds nothing. */
+void strela_hw_add_exec_counters(struct strela_device *sdev,
+				 struct strela_job *job)
+{
+	lockdep_assert_held(&sdev->lock);
+
+	if (sdev->is_sim)
+		return;
+
+	job->exec_cycles += readl(sdev->base + STRELA_REG_CNTR_EXEC);
+	job->stall_cycles += readl(sdev->base + STRELA_REG_CNTR_STALL);
+}
+
 void strela_hw_stop(struct strela_device *sdev)
 {
 	struct strela_job *active;

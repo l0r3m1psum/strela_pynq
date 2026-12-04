@@ -14,3 +14,5 @@ strela2-y := \
 	strela_job.o
 
 ccflags-y += -I$(src)/../include/uapi
+
+CFLAGS_strela_job.o := -I$(src)

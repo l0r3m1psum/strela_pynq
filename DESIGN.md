@@ -143,6 +143,7 @@ DRM device shared by three cores, which here is a few lines of `strela_probe()`.
 | `strela_job.c` | validating a submit, the `drm_sched` backend and its init/fini, fences, the KUnit tests |
 | `strela_gem.c` | buffer objects: allocation, freeing, `GEM_NEW` and `GEM_SYNC` |
 | `strela_registers.h` | register offsets and bits |
+| `strela_trace.h` | the `strela:strela_job_done` tracepoint (D15) |
 
 Rocket splits `rocket_device.c` from `rocket_core.c` because an RK3588 has three
 NPU cores behind one device node. STRELA has one CGRA per device, so there is
@@ -450,6 +451,47 @@ Consequences:
   signalled stub fence would have been simpler, but it would have broken that
   order. libstrela accepts an empty job too.
 
+### D15 — Cycle counters go out through a tracepoint
+`strela:strela_job_done` fires once per job that ran on the device, from the
+completion interrupt, just before its fence signals:
+
+```
+dev=43c00000.cgra_axi_lite id=118 runs=22 ns=5521040 exec=527400 stall=0
+```
+
+- **`exec` and `stall`** sum `CNTR_EXEC` and `CNTR_STALL` (100 MHz cycles) over
+  the job's runs. The hardware restarts both at every start, so
+  `strela_hw_add_exec_counters()` reads them in the interrupt, before the next
+  run starts. A simulated device has no counters and reports 0.
+- **`ns`** is the time from `run_job()` to the interrupt. The event's timestamp
+  minus `ns` is when the job started, which is what showing that two devices
+  overlap needs.
+- **`id`** is the scheduler's job id, the one `gpu_scheduler:drm_run_job` prints.
+  Each device counts its own.
+
+Why a tracepoint and not the alternatives:
+
+- **A perf PMU** would give only system-wide totals, with no job boundaries.
+- **DRM fdinfo** gives per-client totals. Neither shows one dispatch's two halves
+  side by side.
+- **A tracepoint** gives the per-job values with a timestamp, through tracefs or
+  `perf record -e strela:strela_job_done`, and costs nothing while it is off.
+
+**Only the jobs that start with the event on are counted.** `run_job()` records
+whether the event is on in `job->traced`, and only those jobs read the
+counters, two register reads per run. A job that was already running when the
+event came on emits nothing, rather than a partial sum.
+
+**Every kernel carries event tracing for this.** The board's defconfig has
+`CONFIG_FTRACE` off, which compiles the tracepoint to nothing.
+`tools/config/module.config` turns on `FTRACE` and `FTRACE_SYSCALLS`. Through
+`TRACING`, that brings in tracepoints and tracefs, plus the syscall tracepoints,
+which time the ioctls and polls around a job on the same clock.
+`ENABLE_DEFAULT_TRACERS` would have been the bare minimum, but x86_64_defconfig
+already enables a tracer, which hides that option on the x86 test kernel. The
+core suite checks the event on the test kernels. `perf record` also needs a
+`perf` binary on the board.
+
 ### D10 — Simulation is a mode of the same driver
 `sim_dev_count=N` registers N platform devices with no device-tree node;
 `strela_device.is_sim` is derived from the absence of that node, and the hardware
@@ -534,7 +576,7 @@ per suite, each time with that suite's parameters:
 
 | Suite | Module parameters | Covers |
 |---|---|---|
-| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), two processes |
+| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), the `strela_job_done` event (once per traced job, its run count and device time; skipped without tracefs), two processes |
 | `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fence fds across devices, a bad in-fence, a batch longer than the timeout, an empty batch waiting for the job ahead of it, and leaving work in flight for teardown to fail |
 | `timeout` | `sim_job_delay_us=900000` | jobs exceeding the 500 ms timeout |
 | `library` | `sim_dev_count=2` | libstrela on top of the driver |
@@ -594,8 +636,10 @@ Roughly in the order I would do them.
    `UNIMPLEMENTED`, and `dispatch`/`copy_buffer`/`queue_execute` there are no-ops.
 8. **Error reporting per job.** The hardware may be able to report how many words
    each output wrote, or an overflow bit; nothing is read back today.
-9. **Performance counters.** `CNTR_CONF`, `CNTR_EXEC` and `CNTR_STALL` are unused;
-    they would feed IREE's profiling hooks.
+9. **Performance counters.** `CNTR_EXEC` and `CNTR_STALL` go out through the
+    `strela_job_done` tracepoint (D15). `CNTR_CONF` is still unread, and
+    `CNTR_STALL` has read 0 on every run measured so far, so what it counts is
+    unknown. None of them feed IREE's profiling hooks yet.
 
 ---
 

@@ -1588,6 +1588,96 @@ static void test_batch_runs(int fd)
 	munmap(out_ptr, BYTES);
 }
 
+#define TRACE_DIR "/sys/kernel/tracing/"
+#define JOB_DONE_ENABLE TRACE_DIR "events/strela/strela_job_done/enable"
+
+static bool write_file(const char *path, int flags, const char *s)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC | flags);
+	bool ok = fd >= 0 && write(fd, s, strlen(s)) == (ssize_t)strlen(s);
+
+	if (fd >= 0)
+		close(fd);
+	return ok;
+}
+
+/* Submit a bypass job of up to 3 runs and wait for it. */
+static void run_bypass_job(int fd, __u32 config, __u32 in, __u32 out, int runs)
+{
+	struct drm_strela_run run[3] = { 0 };
+	struct drm_strela_submit args = {
+		.config = { .handle = config, .count = 80 },
+		.in_fence_fd = -1,
+	};
+
+	for (int r = 0; r < runs; r++) {
+		run[r].inputs[0] = (struct drm_strela_strided_binding){
+			.handle = in, .count = 16, .stride = 1,
+		};
+		run[r].outputs[0] = (struct drm_strela_binding){
+			.handle = out, .count = 16,
+		};
+	}
+	CHECK(strela_submit(fd, &args, run, runs) == 0, "submit failed: %s", strerror(errno));
+	CHECK(fence_wait(args.out_fence_fd, 4000), "fence never signalled");
+	fence_put(args.out_fence_fd);
+}
+
+/* strela:strela_job_done fires once per job, as it finishes, with its run
+ * count and its time on the device; a job that starts while the event is off
+ * is not traced. Needs tracefs, which the board's kernel does not have. */
+static void test_job_done_tracepoint(int fd)
+{
+	enum { RUNS = 3 };
+	__u32 config, in, out, delay_us = 0;
+	unsigned long long id, ns, exec, stall;
+	unsigned int runs;
+	char trace[8192], *line, *next;
+	int events = 0, tfd;
+	ssize_t len = 0, n;
+
+	if (access(JOB_DONE_ENABLE, W_OK)) {
+		ksft_test_result_skip("a finished job is traced once (needs tracefs)\n");
+		return;
+	}
+	get_param("sim_job_delay_us", &delay_us);
+	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
+
+	CHECK(write_file(TRACE_DIR "trace", O_TRUNC, ""), "cannot clear the trace");
+	run_bypass_job(fd, config, in, out, 1);
+	CHECK(write_file(JOB_DONE_ENABLE, 0, "1"), "cannot enable the event");
+	run_bypass_job(fd, config, in, out, RUNS);
+	CHECK(write_file(JOB_DONE_ENABLE, 0, "0"), "cannot disable the event");
+
+	tfd = open(TRACE_DIR "trace", O_RDONLY | O_CLOEXEC);
+	CHECK(tfd >= 0, "cannot read the trace: %s", strerror(errno));
+	while (tfd >= 0 && (n = read(tfd, trace + len, sizeof trace - 1 - len)) > 0)
+		len += n;
+	if (tfd >= 0)
+		close(tfd);
+	trace[len] = '\0';
+
+	for (line = strtok_r(trace, "\n", &next); line; line = strtok_r(NULL, "\n", &next)) {
+		const char *fields = strstr(line, "strela_job_done: ");
+
+		if (!fields)
+			continue;
+		events++;
+		fields = strstr(fields, " id=");
+		if (!fields || sscanf(fields, " id=%llu runs=%u ns=%llu exec=%llu stall=%llu",
+				      &id, &runs, &ns, &exec, &stall) != 5) {
+			CHECK(false, "malformed event: %s", line);
+			continue;
+		}
+		CHECK(runs == RUNS, "the event says %u runs, the job had %d", runs, RUNS);
+		/* The simulator spends at least the delay on every run. */
+		CHECK(ns >= (unsigned long long)RUNS * delay_us * 1000 / 2,
+		      "%llu ns on the device, under half of %d runs of %u us",
+		      ns, RUNS, delay_us);
+	}
+	CHECK(events == 1, "%d strela_job_done events for one traced job", events);
+}
+
 /* A run that never finishes (H13, as in test_starved_output) fails its whole
  * batch, although the run before it made progress. The device is usable
  * afterwards. */
@@ -2005,6 +2095,7 @@ static const struct test core_tests[] = {
 	{ "the fence fd is close-on-exec", test_fence_fd_cloexec },
 	{ "a starved output times out", test_starved_output },
 	{ "a batch executes every run", test_batch_runs },
+	{ "a finished job is traced once", test_job_done_tracepoint },
 	{ "a starved run fails its batch", test_batch_starved_run },
 	{ "a batch with a bad run is rejected whole", test_batch_bad_run },
 	{ "an empty batch completes", test_batch_empty },
