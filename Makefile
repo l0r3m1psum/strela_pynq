@@ -7,6 +7,7 @@ BOARD_MODULE := $(PYNQ)/driver/strela2.ko
 BOARD_TESTS  := $(PYNQ)/tests/test_strela2
 BOARD_LIB    := $(PYNQ)/lib/libstrela.so
 BOARD_LIB_A  := $(PYNQ)/lib/libstrela.a
+BOARD_PERF   := $(PYNQ)/perf/build/perf
 
 ARM_TREE := $(CURDIR)/qemu-kernel-arm
 X86_TREE := $(CURDIR)/qemu-kernel-x86_64
@@ -26,7 +27,7 @@ LIB_SRC    := $(wildcard lib/*.c include/*.h)
 TESTS      := $(MAKE) -C tests KSRC=$(CURDIR)/3rdparty/linux-xlnx
 LIB        := $(MAKE) -C lib
 
-.PHONY: all driver lib board-tests test test-arm test-x86_64 board-kernel test-kernels clean test-board
+.PHONY: all driver lib board-tests test test-arm test-x86_64 board-kernel board-perf test-kernels clean test-board
 
 all: driver lib board-tests
 
@@ -53,9 +54,15 @@ $(BOARD_TESTS): $(BOARD_KERNEL) $(BOARD_LIB_A) tests/test_strela2.c
 	$(TESTS) ARCH=arm CROSS_COMPILE=$(CROSS) CC=$(ARM_CC) \
 		KDIR=$(PYNQ)/kernel OUT=$(PYNQ)/tests LIBSTRELA=$(BOARD_LIB_A) test_bin
 
-test-board: board-tests
+board-perf: $(BOARD_PERF)
+
+$(BOARD_PERF):
+	tools/build_perf.sh
+
+test-board: board-tests $(BOARD_PERF)
 	tools/download_board_config.sh
 	tools/download_device_tree_overlay.sh
+	tools/download_perf.sh
 	tools/download_tests.sh
 
 test: test-arm test-x86_64
