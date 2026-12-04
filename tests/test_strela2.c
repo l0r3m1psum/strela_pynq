@@ -1625,11 +1625,12 @@ static void run_bypass_job(int fd, __u32 config, __u32 in, __u32 out, int runs)
 
 /* strela:strela_job_done fires once per job, as it finishes, with its run
  * count and its time on the device; a job that starts while the event is off
- * is not traced. Needs tracefs, which the board's kernel does not have. */
+ * is not traced. On the simulator the time covers the simulated delay; on the
+ * CGRA the exec counter has counted. */
 static void test_job_done_tracepoint(int fd)
 {
 	enum { RUNS = 3 };
-	__u32 config, in, out, delay_us = 0;
+	__u32 config, in, out, delay_us = 0, sim_devs = 0;
 	unsigned long long id, ns, exec, stall;
 	unsigned int runs;
 	char trace[8192], *line, *next;
@@ -1641,9 +1642,11 @@ static void test_job_done_tracepoint(int fd)
 		return;
 	}
 	get_param("sim_job_delay_us", &delay_us);
+	get_param("sim_dev_count", &sim_devs);
 	CHECK(make_buffers(fd, &config, &in, &out) == 0, "gem_new failed");
 
 	CHECK(write_file(TRACE_DIR "trace", O_TRUNC, ""), "cannot clear the trace");
+	CHECK(write_file(TRACE_DIR "tracing_on", 0, "1"), "cannot turn tracing on");
 	run_bypass_job(fd, config, in, out, 1);
 	CHECK(write_file(JOB_DONE_ENABLE, 0, "1"), "cannot enable the event");
 	run_bypass_job(fd, config, in, out, RUNS);
@@ -1670,10 +1673,15 @@ static void test_job_done_tracepoint(int fd)
 			continue;
 		}
 		CHECK(runs == RUNS, "the event says %u runs, the job had %d", runs, RUNS);
-		/* The simulator spends at least the delay on every run. */
-		CHECK(ns >= (unsigned long long)RUNS * delay_us * 1000 / 2,
-		      "%llu ns on the device, under half of %d runs of %u us",
-		      ns, RUNS, delay_us);
+		if (sim_devs) {
+			/* The simulator spends at least the delay on every run. */
+			CHECK(ns >= (unsigned long long)RUNS * delay_us * 1000 / 2,
+			      "%llu ns on the device, under half of %d runs of %u us",
+			      ns, RUNS, delay_us);
+		} else {
+			CHECK(ns > 0 && exec > 0, "the CGRA reported %llu ns and %llu exec cycles",
+			      ns, exec);
+		}
 	}
 	CHECK(events == 1, "%d strela_job_done events for one traced job", events);
 }

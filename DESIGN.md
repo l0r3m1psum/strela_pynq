@@ -484,12 +484,11 @@ event came on emits nothing, rather than a partial sum.
 
 **Every kernel carries event tracing for this.** The board's defconfig has
 `CONFIG_FTRACE` off, which compiles the tracepoint to nothing.
-`tools/config/module.config` turns on `FTRACE` and `FTRACE_SYSCALLS`. Through
-`TRACING`, that brings in tracepoints and tracefs, plus the syscall tracepoints,
-which time the ioctls and polls around a job on the same clock.
-`ENABLE_DEFAULT_TRACERS` would have been the bare minimum, but x86_64_defconfig
-already enables a tracer, which hides that option on the x86 test kernel. The
-core suite checks the event on the test kernels. `perf record` also needs a
+`tools/config/module.config` turns on `FTRACE` and `ENABLE_DEFAULT_TRACERS`, the
+smallest tracer that brings in `TRACING`, and with it tracepoints and tracefs.
+Any other tracer hides that option, so the x86 test kernel turns off
+x86_64_defconfig's blktrace (`tools/config/x86_64.config`). The core suite checks
+the event on the test kernels. `perf record` also needs a
 `perf` binary on the board.
 
 ### D10 — Simulation is a mode of the same driver
@@ -576,7 +575,7 @@ per suite, each time with that suite's parameters:
 
 | Suite | Module parameters | Covers |
 |---|---|---|
-| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), the `strela_job_done` event (once per traced job, its run count and device time; skipped without tracefs), two processes |
+| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), the `strela_job_done` event (once per traced job, with its run count, plus the simulated delay or, on the CGRA, nonzero exec cycles; skipped without tracefs), two processes |
 | `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fence fds across devices, a bad in-fence, a batch longer than the timeout, an empty batch waiting for the job ahead of it, and leaving work in flight for teardown to fail |
 | `timeout` | `sim_job_delay_us=900000` | jobs exceeding the 500 ms timeout |
 | `library` | `sim_dev_count=2` | libstrela on top of the driver |
