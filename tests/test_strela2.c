@@ -557,6 +557,100 @@ static void test_buffers_outlive_handles(int fd)
 	fence_put(sync);
 }
 
+/* Exports a buffer of fd as a dma-buf and imports it on other. Returns 0 and the
+ * handle on other, or -1 with errno set. */
+static int gem_share(int fd, __u32 handle, int other, __u32 *other_handle)
+{
+	struct drm_prime_handle export = {
+		.handle = handle, .flags = DRM_CLOEXEC, .fd = -1,
+	};
+	struct drm_prime_handle import = { 0 };
+	int ret, err;
+
+	if (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export) < 0)
+		return -1;
+	import.fd = export.fd;
+	ret = ioctl(other, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import);
+	err = errno;
+	close(export.fd);
+	errno = err;
+	if (ret == 0)
+		*other_handle = import.handle;
+	return ret;
+}
+
+/* A buffer one device exports and another imports is the same memory: a job on
+ * the importer leaves its output where the exporter's mapping reads it, also
+ * when the handles it ran on are closed while it runs. This is what a libstrela
+ * shared device stands on. */
+static void test_prime_import(int fd0)
+{
+	enum { N = 16 };
+	__u32 config, spare_in, spare_out, in0, out0, in1, out1;
+	__u32 *in_ptr, *out_ptr;
+	int sync, i;
+	int fd1 = strela_open(1);
+
+	if (fd1 < 0) {
+		ksft_test_result_skip("a buffer imported from another device (needs two devices)\n");
+		return;
+	}
+
+	/* The spares come with the config and are not used. */
+	if (make_buffers(fd1, &config, &spare_in, &spare_out) ||
+	    gem_new_mapped(fd0, N * STRELA_WORD_SIZE, &in0, (void **)&in_ptr) ||
+	    gem_new_mapped(fd0, N * STRELA_WORD_SIZE, &out0, (void **)&out_ptr)) {
+		CHECK(false, "buffer setup failed: %s", strerror(errno));
+		goto out;
+	}
+
+	CHECK(gem_sync(fd0, in0, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE,
+		0, N * STRELA_WORD_SIZE) == 0, "sync(in) failed: %s", strerror(errno));
+	CHECK(gem_sync(fd0, out0, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_WRITE,
+		0, N * STRELA_WORD_SIZE) == 0, "sync(out) failed: %s", strerror(errno));
+	for (i = 0; i < N; i++) {
+		in_ptr[i] = 0xfeed0000u + i;
+		out_ptr[i] = 0xdeadbeefu;
+	}
+	CHECK(gem_sync(fd0, out0, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE,
+		0, N * STRELA_WORD_SIZE) == 0, "sync(out) failed: %s", strerror(errno));
+	CHECK(gem_sync(fd0, in0, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_WRITE,
+		0, N * STRELA_WORD_SIZE) == 0, "sync(in) failed: %s", strerror(errno));
+
+	if (gem_share(fd0, in0, fd1, &in1) || gem_share(fd0, out0, fd1, &out1)) {
+		CHECK(false, "sharing a buffer failed: %s", strerror(errno));
+		goto unmap;
+	}
+
+	sync = submit(fd1, config, in1, out1);
+	CHECK(sync >= 0, "submit on the importer failed: %s", strerror(errno));
+	if (sync < 0)
+		goto unmap;
+
+	/* The job holds the buffers, not the handles. out0 stays open for the
+	 * invalidate below. */
+	CHECK(gem_close(fd1, in1) == 0 && gem_close(fd1, out1) == 0 &&
+	      gem_close(fd0, in0) == 0, "gem_close failed: %s", strerror(errno));
+
+	CHECK(fence_wait(sync, 4000), "fence never signalled");
+	CHECK(fence_status(sync) > 0, "the job reported an error");
+	fence_put(sync);
+
+	CHECK(gem_sync(fd0, out0, DRM_STRELA_SYNC_PREP | DRM_STRELA_SYNC_READ,
+		0, N * STRELA_WORD_SIZE) == 0, "invalidate(out) failed: %s", strerror(errno));
+	for (i = 0; i < N; i++)
+		CHECK(out_ptr[i] == 0xfeed0000u + i, "word %d is 0x%08x, expected 0x%08x",
+		      i, out_ptr[i], 0xfeed0000u + i);
+	CHECK(gem_sync(fd0, out0, DRM_STRELA_SYNC_FINI | DRM_STRELA_SYNC_READ,
+		0, N * STRELA_WORD_SIZE) == 0, "invalidate(out) failed: %s", strerror(errno));
+
+unmap:
+	munmap(in_ptr, N * STRELA_WORD_SIZE);
+	munmap(out_ptr, N * STRELA_WORD_SIZE);
+out:
+	close(fd1);
+}
+
 /* A rejected submit returns an error, queues nothing, and leaks no fd. */
 static void test_bad_handle(int fd)
 {
@@ -901,10 +995,10 @@ static void test_leave_work_queued(int fd)
 static void test_lib_allocator_exhaustion(int fd)
 {
 	unsigned which = strela_minor(fd);
-	strela_dev *dev = strela_dev_init(which);
+	strela_dev *dev = strela_dev_init(which, NULL);
 
 	// The function is idempotent.
-	dev = strela_dev_init(which);
+	dev = strela_dev_init(which, NULL);
 
 	// printf("Testing STRELA %d\n", which);
 	CHECK(strela_dev_ok(dev), "strela_dev_init failed");
@@ -919,7 +1013,7 @@ static void test_lib_allocator_exhaustion(int fd)
 		CHECK(strela_dev_get_err(dev).errnum == -STRELA_ERR_NO_MEM,
 			"This test should have exhausted memory");
 		strela_dev_deinit(dev);
-		dev = strela_dev_init(which);
+		dev = strela_dev_init(which, NULL);
 	}
 }
 
@@ -929,7 +1023,7 @@ static void test_lib_allocator_exhaustion(int fd)
 static void test_lib_kernel_free_all(int fd)
 {
 	enum { SLOTS = 128 };
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	bool seen[SLOTS] = { false };
 	int n = 0;
 
@@ -962,7 +1056,7 @@ static void test_lib_basic(int fd) {
 	CHECK(strela_dev_count(&count) != -1, "Can't count STRELAs");
 
 	for (unsigned i = 0; i < count; i++) {
-		strela_dev *dev = strela_dev_init(i);
+		strela_dev *dev = strela_dev_init(i, NULL);
 		CHECK(strela_dev_ok(dev), "STRELA dev not ok");
 		strela_dev_deinit(dev);
 	}
@@ -988,7 +1082,7 @@ static void test_lib_all_devices_at_once(int fd)
 		count = ARRAY_SIZE(devs);
 
 	for (unsigned i = 0; i < count; i++) {
-		devs[i] = strela_dev_init(i);
+		devs[i] = strela_dev_init(i, NULL);
 		CHECK(strela_dev_ok(devs[i]),
 		      "STRELA %u failed to open with %u already open: error %d",
 		      i, i, strela_dev_get_err(devs[i]).errnum);
@@ -1052,7 +1146,7 @@ static strela_job_state lib_run(strela_dev *dev, strela_kernel kernel,
 static void test_lib_bypass(int fd)
 {
 
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	size_t len = 10;
 	size_t alloc_len = LIB_SYNC_WORDS;
 
@@ -1142,7 +1236,7 @@ static void test_lib_bypass(int fd)
 static void test_lib_batch(int fd)
 {
 	enum { CONFS = 4, N = LIB_SYNC_WORDS, WORDS = CONFS * N };
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
 	strela_buffer input = strela_buffer_alloc(dev, WORDS);
@@ -1207,6 +1301,97 @@ static void test_lib_batch(int fd)
 	strela_kernel_free_all(dev);
 }
 
+/* A shared device runs jobs on its owner's buffers: a batch split between the
+ * two, both halves submitted before either is waited on, leaves every output
+ * right. The shared device has no buffers of its own, and its owner is fixed. */
+static void test_lib_shared_device(int fd)
+{
+	enum { CONFS = 4, HALF = CONFS / 2, N = LIB_SYNC_WORDS, WORDS = CONFS * N };
+	strela_conf confs[CONFS];
+	strela_job job0, job1;
+	unsigned count = 0;
+	(void) fd;
+
+	CHECK(strela_dev_count(&count) != -1, "Can't count STRELAs");
+	if (count < 2) {
+		ksft_test_result_skip("a shared device works on its owner's memory (needs two devices)\n");
+		return;
+	}
+
+	strela_dev *owner = strela_dev_init(0, NULL);
+	strela_dev *shared = strela_dev_init(1, owner);
+	CHECK(strela_dev_ok(owner) && strela_dev_ok(shared), "initialization failed: %d %d",
+	      strela_dev_get_err(owner).errnum, strela_dev_get_err(shared).errnum);
+	if (!strela_dev_ok(owner) || !strela_dev_ok(shared))
+		goto out;
+
+	strela_kernel kernel0 = strela_kernel_alloc(owner);
+	strela_kernel_set(owner, kernel0, bypass_kernel_bitstream);
+	strela_kernel kernel1 = strela_kernel_alloc(shared);
+	strela_kernel_set(shared, kernel1, bypass_kernel_bitstream);
+	strela_buffer input = strela_buffer_alloc(owner, WORDS);
+	strela_buffer output = strela_buffer_alloc(owner, WORDS);
+	CHECK(strela_dev_ok(owner) && strela_dev_ok(shared), "setup failed");
+	if (!strela_dev_ok(owner) || !strela_dev_ok(shared))
+		goto out;
+
+	strela_word *in = strela_buffer_to_ptr(owner, input);
+	strela_word *out = strela_buffer_to_ptr(owner, output);
+	for (size_t i = 0; i < WORDS; i++) {
+		in[i] = 0x7000 + i;
+		out[i] = 0;
+	}
+	for (size_t k = 0; k < CONFS; k++) {
+		confs[k] = (strela_conf){
+			.inp0_offset = input.offset_words_from_base + k * N,
+			.inp0_count = N, .inp0_stride = 1,
+			.out0_offset = output.offset_words_from_base + (CONFS - 1 - k) * N,
+			.out0_count = N,
+		};
+	}
+	strela_buffer_flush(owner, input, 0, WORDS);
+	strela_buffer_flush(owner, output, 0, WORDS);
+
+	job0 = strela_job_submit(owner, kernel0, confs, HALF);
+	job1 = strela_job_submit(shared, kernel1, confs + HALF, CONFS - HALF);
+	CHECK(strela_job_wait(owner, job0, 2000) == STRELA_JOB_OK, "the owner's half did not complete");
+	CHECK(strela_job_wait(shared, job1, 2000) == STRELA_JOB_OK, "the shared half did not complete");
+	if (job0.valid)
+		strela_job_free(owner, job0);
+	if (job1.valid)
+		strela_job_free(shared, job1);
+
+	strela_buffer_inval(owner, output, 0, WORDS);
+	CHECK(strela_dev_ok(owner) && strela_dev_ok(shared), "the batch failed: %d %d",
+	      strela_dev_get_err(owner).errnum, strela_dev_get_err(shared).errnum);
+	for (size_t k = 0; k < CONFS; k++) {
+		for (size_t i = 0; i < N; i++) {
+			strela_word want = 0x7000 + k * N + i;
+			strela_word got = out[(CONFS - 1 - k) * N + i];
+			CHECK(got == want, "conf %zu word %zu is %d, expected %d", k, i, got, want);
+		}
+	}
+
+	/* Buffers are the owner's. */
+	CHECK(!strela_buffer_alloc(shared, N).valid
+	      && strela_dev_get_err(shared).errnum == -STRELA_ERR_BAD_ARG,
+	      "a shared device allocated a buffer");
+	strela_dev_reset_err(shared);
+
+	/* The owner is fixed: not even none. */
+	CHECK(strela_dev_init(1, NULL) == shared
+	      && strela_dev_get_err(shared).errnum == -STRELA_ERR_BAD_ARG,
+	      "a shared device became an owner");
+	strela_dev_reset_err(shared);
+	CHECK(strela_dev_ok(strela_dev_init(1, owner)),
+	      "reinitializing with the same owner failed");
+
+out:
+	/* The shared device first. */
+	strela_dev_deinit(shared);
+	strela_dev_deinit(owner);
+}
+
 /* Correct use only: every buffer is flushed after the CPU writes it and
  * invalidated after the device does, while buffers are freed and reallocated
  * around them. The allocator's headers live in the same non-coherent memory, in
@@ -1217,7 +1402,7 @@ static void test_lib_batch(int fd)
 static void test_lib_sync_stress(int fd)
 {
 	enum { BUFS = 24, ROUNDS = 96, MAX_WORDS = 4 * LIB_SYNC_WORDS, EVICT = 4 << 20 };
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_buffer bufs[BUFS];
 	static strela_word shadow[BUFS][MAX_WORDS];
@@ -1297,7 +1482,7 @@ static void test_lib_sync_stress(int fd)
 
 static void test_lib_partial_relu(int fd)
 {
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	size_t len = 10;
 	size_t alloc_len = LIB_SYNC_WORDS;
 
@@ -1839,7 +2024,7 @@ static void test_batch_longer_than_timeout(int fd)
 
 
 static void test_lib_job_resource_exhaustion(int fd) {
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
@@ -1867,7 +2052,7 @@ static void test_lib_job_resource_exhaustion(int fd) {
 
 	/* We purposefully don't free the jobs: strela_dev_init waits for them and
 	 * frees them. */
-	dev = strela_dev_init(strela_minor(fd));
+	dev = strela_dev_init(strela_minor(fd), NULL);
 
 	{
 		/* Things before device initialization are invalidated. */
@@ -1882,7 +2067,7 @@ static void test_lib_job_resource_exhaustion(int fd) {
 
 static void
 test_lib_job_submit_and_wait(int fd) {
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_kernel_set(dev, kernel, bypass_kernel_bitstream);
@@ -1920,7 +2105,7 @@ test_lib_job_submit_and_wait(int fd) {
  * and the kernel's slot may be reused right after the free. */
 static void
 test_lib_kernel_free_with_jobs(int fd) {
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	strela_conf conf = {0};
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_kernel reused;
@@ -1958,7 +2143,7 @@ test_lib_kernel_free_with_jobs(int fd) {
  * use of a freed handle is refused. */
 static void
 test_lib_kernel_double_free(int fd) {
-	strela_dev *dev = strela_dev_init(strela_minor(fd));
+	strela_dev *dev = strela_dev_init(strela_minor(fd), NULL);
 	strela_kernel kernel = strela_kernel_alloc(dev);
 	strela_kernel invalid, a, b;
 	strela_conf conf = {0};
@@ -2097,6 +2282,7 @@ static const struct test core_tests[] = {
 	{ "gem sync checks its arguments", test_gem_sync_args },
 	{ "jobs complete in order", test_fifo_order },
 	{ "buffers outlive their handles", test_buffers_outlive_handles },
+	{ "a buffer imported from another device", test_prime_import },
 	{ "bad handle is rejected cleanly", test_bad_handle },
 	{ "a zero handle is rejected", test_zero_handle },
 	{ "an idle binding ignores its stride", test_idle_binding },
@@ -2136,6 +2322,7 @@ static const struct test library_tests[] = {
 	{ "freeing all kernels frees each once",  test_lib_kernel_free_all },
 	{ "four way bypass",  test_lib_bypass },
 	{ "a library job runs a batch",  test_lib_batch },
+	{ "a shared device works on its owner's memory",  test_lib_shared_device },
 	{ "syncs leave neighbours and headers alone",  test_lib_sync_stress },
 	{ "basic job system resource exhaustion" , test_lib_job_resource_exhaustion },
 	{ "submit and wait for some jobs", test_lib_job_submit_and_wait },

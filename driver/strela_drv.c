@@ -89,8 +89,10 @@ static const struct drm_driver strela_drm_driver = {
 	.postclose = strela_postclose,
 	/* No .gem_create_object: strela_gem_create() builds our objects, and
 	 * leaving the hook unset is what keeps imported dma-bufs on the
-	 * helper's default funcs (see strela_gem_free). */
-	DRM_GEM_DMA_DRIVER_OPS,
+	 * helper's default funcs (see strela_gem_free). _VMAP gives an
+	 * imported buffer a kernel vaddr, which the simulator copies through;
+	 * on hardware it is the exporter's existing mapping. */
+	DRM_GEM_DMA_DRIVER_OPS_VMAP,
 };
 
 /* This function runs multiple times. Once for each real STRELA and once for
@@ -119,6 +121,9 @@ static int strela_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "no usable 32-bit DMA mask\n");
+	/* A buffer is one segment, of any size: mapping a 32 MB dma-buf from
+	 * another STRELA must not exceed the 64 KB default (DESIGN.md D14). */
+	dma_set_max_seg_size(&pdev->dev, UINT_MAX);
 
 	ret = strela_hw_setup(sdev, pdev);
 	if (ret)

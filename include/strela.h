@@ -63,8 +63,17 @@ typedef struct strela_dev strela_dev;
 int         strela_dev_count(unsigned *count);
 /* The pointer returned by this function is never null. This function can be
  * called multiple times on the same device and it just reinitializes its
- * resources i.e. allocators and jobs. */
-strela_dev *strela_dev_init(unsigned which_strela);
+ * resources i.e. allocators and jobs.
+ *
+ * With `owner` NULL the device has tensor memory of its own. Otherwise it is
+ * opened on `owner`'s tensor memory: the same buffer, imported through PRIME, so
+ * a conf names the same words on both devices. It has kernels and jobs of its
+ * own, but buffers are made, mapped and synced through `owner` only: buffer
+ * calls on it give BAD_ARG, and strela_buffer_to_ptr aborts. `owner` must have
+ * been initialized with a NULL owner. A device cannot change owner, or become
+ * shared or stop being shared, without a deinit first (BAD_ARG). Deinit it
+ * before `owner`. */
+strela_dev *strela_dev_init(unsigned which_strela, strela_dev *owner);
 void        strela_dev_deinit(strela_dev *dev);
 bool        strela_dev_ok(strela_dev *dev);
 void        strela_dev_reset_err(strela_dev *dev);

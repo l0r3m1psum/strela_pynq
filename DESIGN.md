@@ -451,6 +451,42 @@ Consequences:
   signalled stub fence would have been simpler, but it would have broken that
   order. libstrela accepts an empty job too.
 
+### D14 — Two CGRAs share one tensor buffer through PRIME
+The board has two CGRAs, and the workgroups of a dispatch are independent, so
+IREE splits each dispatch between them. A conf names words of the tensors
+buffer by offset, and a GEM handle belongs to one open file, so the second
+device has to name the **same** buffer: `strela_dev_init(which, owner)`, with
+an owner that is not NULL, exports the owner's tensors buffer as a dma-buf (`PRIME_HANDLE_TO_FD`) and
+imports it on its own file (`PRIME_FD_TO_HANDLE`). The import gets a handle;
+`strela_job_submit` is unchanged.
+
+The driver needed two changes:
+
+- **A kernel address for imports.** `DRM_GEM_DMA_DRIVER_OPS_VMAP` replaces
+  `DRM_GEM_DMA_DRIVER_OPS`, because the simulator's bypass copies through
+  `vaddr`.
+- **No segment size limit.** The import maps the whole buffer for the importing
+  device as one 32 MB segment, past the 64 KB default, so probe calls
+  `dma_set_max_seg_size(UINT_MAX)`. `DMA_API_DEBUG` on the x86 test kernel
+  caught this.
+
+Everything else was already there:
+PRIME comes with `DRIVER_GEM`, the buffers are contiguous CMA with no IOMMU, so
+the import's `dma_addr` is the same memory, and imports keep the helper's own
+`free` (see `strela_gem_free`). No uapi change.
+
+- **One owner.** Buffers are allocated, mapped and synced through the owner
+  only. On a shared device the buffer calls give `BAD_ARG`, and
+  `strela_buffer_to_ptr` aborts. A device cannot change owner without a deinit.
+- **No second 32 MB allocation.** This also avoids the CMA fragmentation behind
+  the occasional `ENOMEM` with two devices open.
+- **Lifetimes.** The import holds the dma-buf, so the memory outlives the
+  owner's handle for as long as a job on the shared device still runs. Deinit
+  the shared device first all the same: the owner's buffers are what it names.
+- **No fences between them.** The two halves of a dispatch are independent:
+  IREE submits one job per device, then waits for both. `in_fence_fd` (D11)
+  would order them if that ever mattered.
+
 ### D15 — Cycle counters go out through a tracepoint
 `strela:strela_job_done` fires once per job that ran on the device, from the
 completion interrupt, just before its fence signals:
@@ -575,10 +611,10 @@ per suite, each time with that suite's parameters:
 
 | Suite | Module parameters | Covers |
 |---|---|---|
-| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), the `strela_job_done` event (once per traced job, with its run count, plus the simulated delay or, on the CGRA, nonzero exec cycles; skipped without tracefs), two processes |
+| `core` | `sim_dev_count=2` | basic submit, the bypass copy, input strides, ordering, buffer lifetime, bad and zero handles, idle bindings, the fence fd being close-on-exec, a starved output, batches (every run executed, a starved run, a bad run, an empty batch), the `strela_job_done` event (once per traced job, with its run count, plus the simulated delay or, on the CGRA, nonzero exec cycles; skipped without tracefs), a buffer imported from the other device, two processes |
 | `queue` | two devices, `sim_job_delay_us=100000` | async submit, device independence, in-fence fds across devices, a bad in-fence, a batch longer than the timeout, an empty batch waiting for the job ahead of it, and leaving work in flight for teardown to fail |
 | `timeout` | `sim_job_delay_us=900000` | jobs exceeding the 500 ms timeout |
-| `library` | `sim_dev_count=2` | libstrela on top of the driver |
+| `library` | `sim_dev_count=2` | libstrela on top of the driver, including a shared device running half a batch on its owner's buffers |
 | `allocator` | `sim_dev_count=1` (unused) | libstrela's free list alone: random allocations at alignments up to a page, checked for overlaps and for coalescing back into one block. `test_strela2 allocator <seed>` replays a run |
 
 Reloading between suites also exercises unload, and the `queue` suite ends by

@@ -53,6 +53,9 @@ struct strela_dev {
 
 	bool initialized;
 	strela_res res;
+	/* NULL, or the device whose tensors buffer this one imported: then all
+	 * buffers are made, mapped and synced through that one. */
+	strela_dev *owner;
 	Pool kernel_pool;
 	/* Which kernel slots are handed out: the pool keeps its free list inside
 	 * the slots themselves, so it cannot tell. */
@@ -343,6 +346,16 @@ strela_kernel_free_all(strela_dev *dev) {
 
 /* Buffer submodule ***********************************************************/
 
+/* strela_dev_ok, for a device that has buffers of its own: a shared device
+ * gets BAD_ARG. */
+static bool
+strela_buffer_dev_ok(strela_dev *dev) {
+	if (strela_dev_ok(dev) && dev->owner) {
+		dev->res.errnum = -STRELA_ERR_BAD_ARG;
+	}
+	return strela_dev_ok(dev);
+}
+
 static size_t
 internal_ptr_to_buffer_offset(strela_dev *dev, const void *ptr) {
 	if (!strela_dev_ok(dev)) abort();
@@ -355,7 +368,7 @@ strela_buffer_alloc(strela_dev *dev, size_t size_words) {
 	/* See strela_kernel_alloc. */
 	strela_buffer res;
 	memset(&res, 0, sizeof res);
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		size_t size_bytes = size_words * sizeof (strela_word);
 		if (size_bytes >= size_words) {
 			/* The minimal unit for cache synchornization (i.e flushing and
@@ -383,7 +396,7 @@ strela_buffer_to_ptr(strela_dev *dev, strela_buffer buffer) {
 	// We do not want to return null pointers and requiring that this function
 	// is used only when no error has ever happened is a reasonable request for
 	// the programmer.
-	if (!buffer.valid || !strela_dev_ok(dev)) abort();
+	if (!buffer.valid || !strela_dev_ok(dev) || dev->owner) abort();
 	return (strela_word *) (
 		(uintptr_t) dev->tensors_bo_map
 		+ (uintptr_t) (buffer.offset_words_from_base*sizeof (strela_word))
@@ -395,7 +408,7 @@ strela_buffer_from_ptr(strela_dev *dev, const void *ptr) {
 	/* See strela_kernel_alloc. */
 	strela_buffer res;
 	memset(&res, 0, sizeof res);
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		if ((uintptr_t) dev->tensors_bo_map <= (uintptr_t) ptr
 			&& (uintptr_t) ptr < (uintptr_t) dev->tensors_bo_map + STRELA_TENSOR_MEMORY_SIZE) {
 			res.valid = true;
@@ -416,7 +429,7 @@ strela_buffer_from_ptr(strela_dev *dev, const void *ptr) {
 
 void
 strela_buffer_set_data(strela_dev *dev, strela_buffer buffer, const strela_word *ptr) {
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		if (!buffer.valid) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		} else {
@@ -428,7 +441,7 @@ strela_buffer_set_data(strela_dev *dev, strela_buffer buffer, const strela_word 
 
 void
 strela_buffer_get_data(strela_dev *dev, strela_buffer buffer, strela_word *ptr) {
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		if (!buffer.valid) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		} else {
@@ -443,7 +456,7 @@ strela_buffer_get_data(strela_dev *dev, strela_buffer buffer, strela_word *ptr) 
 
 void
 strela_buffer_free(strela_dev *dev, strela_buffer buffer) {
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		if (!buffer.valid) {
 			dev->res.errnum = -STRELA_ERR_BAD_ARG;
 		} else {
@@ -454,7 +467,8 @@ strela_buffer_free(strela_dev *dev, strela_buffer buffer) {
 
 void
 strela_buffer_free_all(strela_dev *dev) {
-	if (strela_dev_ok(dev)) {
+	/* A shared device has no buffers to free. */
+	if (strela_dev_ok(dev) && !dev->owner) {
 		free_list_free_all(&dev->buffer_free_list);
 	}
 }
@@ -464,7 +478,7 @@ strela_buffer_sync(
 	strela_dev *dev, strela_buffer buffer, __u32 flags, size_t offset, size_t count
 ) {
 	size_t total = STRELA_TENSOR_MEMORY_SIZE / sizeof(strela_word);
-	if (strela_dev_ok(dev)) {
+	if (strela_buffer_dev_ok(dev)) {
 		if (
 			!buffer.valid
 			|| offset > buffer.size_words
@@ -804,8 +818,57 @@ strela_dev_deinit_internal(
 	}
 }
 
+/* Opens the `which`-th STRELA in /dev/accel, or returns -1. */
+static int
+strela_open(unsigned which) {
+	unsigned count = 0;
+	for (accel_iter iter = accel_iter_make();
+		accel_iter_is_valid(&iter);
+		accel_iter_next(&iter)) {
+
+		accel_fd afd = accel_openat(dirfd(iter.dir), iter.ent_name);
+
+		if (afd.fd != -1) {
+			if (strcmp(STRELA_DRM_NAME, afd.drm_name) == 0) {
+				if (count++ == which) {
+					accel_iter_close(&iter);
+					return afd.fd;
+				}
+			}
+			close(afd.fd);
+		}
+	}
+	return -1;
+}
+
+/* Imports `owner`'s tensors buffer on `fd` through PRIME. Returns 0, or -1
+ * with errno set. */
+static int
+strela_import_tensors(int fd, strela_dev *owner, __u32 *handle) {
+	struct drm_prime_handle export = {
+		.handle = owner->tensors_bo_handle,
+		.flags = DRM_CLOEXEC,
+		.fd = -1,
+	};
+	if (ioctl(owner->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &export) == -1) {
+		perror("DRM_IOCTL_PRIME_HANDLE_TO_FD");
+		return -1;
+	}
+	struct drm_prime_handle import = { .fd = export.fd };
+	int ret = ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &import);
+	int saved_errno = errno;
+	if (ret == -1) {
+		perror("DRM_IOCTL_PRIME_FD_TO_HANDLE");
+	}
+	/* The imported handle keeps the dma-buf alive. */
+	close(export.fd);
+	errno = saved_errno;
+	*handle = import.handle;
+	return ret;
+}
+
 strela_dev *
-strela_dev_init(unsigned which_strela) {
+strela_dev_init(unsigned which_strela, strela_dev *owner) {
 	if (which_strela >= STRELA_DEVICE_MAX) {
 		/* We consider this an unrecoverable programmer error. Otherwise it
 		 * becomes cumbersome to handle this corner case. */
@@ -816,31 +879,21 @@ strela_dev_init(unsigned which_strela) {
 	 * present we need to return an error.  */
 	strela_dev *dev = &devices[which_strela];
 
+	if (dev->initialized && dev->owner != owner) {
+		/* The tensors buffer it has cannot become another one. */
+		dev->res.errnum = -STRELA_ERR_BAD_ARG;
+		return dev;
+	}
+
 	dev->res.errnum = STRELA_ERR_OK;
 
 	if (!dev->initialized) {
-		int fd = -1;
-		{
-			unsigned count = 0;
-			for (accel_iter iter = accel_iter_make();
-				accel_iter_is_valid(&iter);
-				accel_iter_next(&iter)) {
-
-				accel_fd afd = accel_openat(dirfd(iter.dir), iter.ent_name);
-
-				if (afd.fd != -1) {
-					if (strcmp(STRELA_DRM_NAME, afd.drm_name) == 0) {
-						if (count++ == which_strela) {
-							fd = afd.fd;
-							accel_iter_close(&iter);
-							break;
-						}
-					}
-					close(afd.fd);
-				}
-			}
+		if (owner && (owner == dev || !owner->initialized || owner->owner)) {
+			dev->res.errnum = -STRELA_ERR_BAD_ARG;
+			return dev;
 		}
 
+		int fd = strela_open(which_strela);
 		if (fd == -1) {
 			errno = ENODEV;
 			perror("STRELA device not found");
@@ -871,18 +924,24 @@ strela_dev_init(unsigned which_strela) {
 			}
 		}
 
+		/* A shared device names its owner's tensors buffer and never maps
+		 * it: buffers are the owner's business. */
 		struct drm_strela_gem_new gem_new_tensors_args = {
 			.size = STRELA_TENSOR_MEMORY_SIZE,
 		};
 		if (dev->res.errnum == STRELA_ERR_OK) {
-			if (ioctl(fd, DRM_IOCTL_STRELA_GEM_NEW, &gem_new_tensors_args) == -1) {
+			if (owner) {
+				if (strela_import_tensors(fd, owner, &gem_new_tensors_args.handle) == -1) {
+					dev->res.errnum = errno;
+				}
+			} else if (ioctl(fd, DRM_IOCTL_STRELA_GEM_NEW, &gem_new_tensors_args) == -1) {
 				perror("DRM_IOCTL_STRELA_GEM_NEW");
 				dev->res.errnum = errno;
 			}
 		}
 
 		void *tensors_free_list_base = NULL;
-		if (dev->res.errnum == STRELA_ERR_OK) {
+		if (dev->res.errnum == STRELA_ERR_OK && !owner) {
 			tensors_free_list_base = mmap(
 				NULL, gem_new_tensors_args.size, PROT_READ | PROT_WRITE,
 				MAP_SHARED, fd, gem_new_tensors_args.offset
@@ -896,6 +955,7 @@ strela_dev_init(unsigned which_strela) {
 		if (dev->res.errnum == STRELA_ERR_OK) {
 			dev->fd = fd;
 			dev->initialized = true;
+			dev->owner = owner;
 			dev->tensors_bo_handle = gem_new_tensors_args.handle;
 			dev->tensors_bo_map = tensors_free_list_base;
 			dev->kernels_bo_handle = gem_new_kernels_args.handle;
@@ -907,11 +967,13 @@ strela_dev_init(unsigned which_strela) {
 				sizeof (strela_word)*STRELA_KERNEL_SIZE,
 				sizeof (strela_word)
 			);
-			free_list_init(
-				&dev->buffer_free_list,
-				dev->tensors_bo_map,
-				STRELA_TENSOR_MEMORY_SIZE
-			);
+			if (!owner) {
+				free_list_init(
+					&dev->buffer_free_list,
+					dev->tensors_bo_map,
+					STRELA_TENSOR_MEMORY_SIZE
+				);
+			}
 			/* This should not be needed but we do it just in case... */
 			memset(dev->jobs, 0, sizeof dev->jobs);
 			for (size_t i = 0; i < COUNTOF(dev->jobs); i++) {

@@ -19,7 +19,7 @@
  * handler — it hardcodes DMA_TO_DEVICE (drm_gem_dma_helper.c:239).
  *
  * Only buffers this driver allocated reach here. An imported dma-buf is built
- * by drm_gem_dma_prime_import_sg_table(), and since the driver no longer has a
+ * by drm_gem_dma_prime_import_sg_table_vmap(), and since the driver no longer has a
  * .gem_create_object hook that object keeps the helper's default funcs and is
  * freed by the helper's own path. */
 static void strela_gem_free(struct drm_gem_object *obj)
